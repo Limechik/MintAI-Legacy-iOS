@@ -33,6 +33,8 @@ static NSString *const kProviderCellIdentifier = @"ProviderCell";
 
 - (void)viewDidLoad {
 	[super viewDidLoad];
+	[self configureItems:[self providers] searchLabel:self.kind == MAProvidersKindChat
+		? MALocalizedString(@"Поиск провайдера") : nil];
 	[[NSNotificationCenter defaultCenter] addObserver:self
 	                                          selector:@selector(languageDidChange:)
 	                                              name:MALanguageDidChangeNotification
@@ -45,6 +47,7 @@ static NSString *const kProviderCellIdentifier = @"ProviderCell";
 
 - (void)languageDidChange:(NSNotification *)notification {
 	self.title = [self screenTitle];
+	self.searchBar.accessibilityLabel = MALocalizedString(@"Поиск провайдера");
 	[self.tableView reloadData];
 }
 
@@ -79,12 +82,9 @@ static NSString *const kProviderCellIdentifier = @"ProviderCell";
 	return 1;
 }
 
-- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
-	return [self providers].count;
-}
-
-- (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
-	return MALocalizedString(@"Отметка галочкой — провайдер, который используется прямо сейчас. Тапни, чтобы задать ключ/URL/модель.");
+- (NSString *)searchTextForItem:(id)item {
+	id<MAConfigurableProvider> provider = item;
+	return [NSString stringWithFormat:@"%@ %@", provider.displayName, provider.baseURLString ?: @""];
 }
 
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
@@ -94,7 +94,7 @@ static NSString *const kProviderCellIdentifier = @"ProviderCell";
 		                              reuseIdentifier:MAThemedReuseID(kProviderCellIdentifier)];
 	}
 
-	id<MAConfigurableProvider> provider = [self providers][indexPath.row];
+	id<MAConfigurableProvider> provider = self.visibleItems[indexPath.row];
 
 	cell.textLabel.text = provider.displayName;
 
@@ -115,7 +115,13 @@ static NSString *const kProviderCellIdentifier = @"ProviderCell";
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
 	[tableView deselectRowAtIndexPath:indexPath animated:YES];
 
-	id<MAConfigurableProvider> provider = [self providers][indexPath.row];
+	id<MAConfigurableProvider> provider = self.visibleItems[indexPath.row];
+	if (self.quickSelection && self.kind == MAProvidersKindChat &&
+	    (!provider.requiresAPIKey || provider.apiKey.length) && provider.baseURLString.length && provider.model.length) {
+		[MAProviderRegistry sharedRegistry].activeProvider = (id<MAProvider>)provider;
+		[self.navigationController popViewControllerAnimated:YES];
+		return;
+	}
 	MAProviderDetailViewController *detailVC;
 
 	if (self.kind == MAProvidersKindChat) {

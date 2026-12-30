@@ -1,4 +1,5 @@
 #import "MAAppearanceSettingsViewController.h"
+#import "MAWindowLayout.h"
 #import "MAWallpaperStore.h"
 #import "MALocalization.h"
 #import "MATheme.h"
@@ -8,15 +9,18 @@ static NSString *const kThemeSwitchCellIdentifier = @"ThemeSwitchCell";
 static const NSInteger kWallpaperSheetTag = 300;
 
 typedef NS_ENUM(NSInteger, MAAppearanceSection) {
-	MAAppearanceSectionTheme = 0,     // светлая / тёмная тема
-	MAAppearanceSectionWallpaper = 1, // обои чата
-	MAAppearanceSectionCount = 2,
+	MAAppearanceSectionStyle,
+	MAAppearanceSectionTheme,
+	MAAppearanceSectionWallpaper,
+	MAAppearanceSectionCount,
 };
 
 @interface MAAppearanceSettingsViewController () <UIActionSheetDelegate, UIImagePickerControllerDelegate, UINavigationControllerDelegate>
 @end
 
-@implementation MAAppearanceSettingsViewController
+@implementation MAAppearanceSettingsViewController {
+	MAPhotoPresenter *_photoPresenter;
+}
 
 - (instancetype)init {
 	self = [super initWithStyle:UITableViewStyleGrouped];
@@ -27,6 +31,7 @@ typedef NS_ENUM(NSInteger, MAAppearanceSection) {
 }
 
 + (NSString *)summary {
+	if ([MATheme sharedTheme].expressive) return @"M3 Expressive";
 	return [MATheme sharedTheme].dark ? MALocalizedString(@"Тёмная") : MALocalizedString(@"Светлая");
 }
 
@@ -54,33 +59,39 @@ typedef NS_ENUM(NSInteger, MAAppearanceSection) {
 }
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
-	return 1; // секция «Тема» — переключатель, секция «Обои» — строка «Обои чата»
+	return section == MAAppearanceSectionStyle ? 2 : 1;
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
+	if (section == MAAppearanceSectionStyle) return MALocalizedString(@"Стиль интерфейса");
 	return (section == MAAppearanceSectionTheme) ? MALocalizedString(@"Тема") : MALocalizedString(@"Обои");
 }
 
-- (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
-	if (section == MAAppearanceSectionTheme) {
-		return MALocalizedString(@"Тёмное оформление всего приложения. Обои чата остаются как есть.");
-	}
-	return MALocalizedString(@"Фон вкладки «Chat». Пузыри сообщений остаются поверх него.");
-}
-
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+	if (indexPath.section == MAAppearanceSectionStyle) {
+		NSString *key = MAThemedReuseID(@"InterfaceStyle");
+		UITableViewCell *choice = [tableView dequeueReusableCellWithIdentifier:key];
+		if (!choice) choice = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:key];
+		BOOL expressive = indexPath.row == 1;
+		BOOL selected = expressive == [MATheme sharedTheme].expressive;
+		choice.textLabel.text = expressive ? @"Material 3 Expressive" : MALocalizedString(@"Классический");
+		choice.textLabel.adjustsFontSizeToFitWidth = YES;
+		choice.accessoryType = selected ? UITableViewCellAccessoryCheckmark : UITableViewCellAccessoryNone;
+		choice.accessibilityTraits = UIAccessibilityTraitButton | (selected ? UIAccessibilityTraitSelected : 0);
+		return choice;
+	}
 	if (indexPath.section == MAAppearanceSectionTheme) {
 		UITableViewCell *switchCell = [tableView dequeueReusableCellWithIdentifier:MAThemedReuseID(kThemeSwitchCellIdentifier)];
 		if (!switchCell) {
 			switchCell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault
 			                                    reuseIdentifier:MAThemedReuseID(kThemeSwitchCellIdentifier)];
-			UISwitch *toggle = [[UISwitch alloc] init];
+			UIControl<MAToggle> *toggle = MANewToggle();
 			[toggle addTarget:self action:@selector(darkThemeSwitchChanged:) forControlEvents:UIControlEventValueChanged];
 			switchCell.accessoryView = toggle;
 			switchCell.selectionStyle = UITableViewCellSelectionStyleNone;
 		}
 		switchCell.textLabel.text = MALocalizedString(@"Тёмная тема");
-		((UISwitch *)switchCell.accessoryView).on = [MATheme sharedTheme].dark;
+		((UIControl<MAToggle> *)switchCell.accessoryView).on = [MATheme sharedTheme].dark;
 		return switchCell;
 	}
 
@@ -113,7 +124,7 @@ typedef NS_ENUM(NSInteger, MAAppearanceSection) {
 
 // Переключаем с небольшой задержкой: сама перерисовка таблицы прервала бы
 // анимацию тумблера, а так он успевает доехать до конца.
-- (void)darkThemeSwitchChanged:(UISwitch *)sender {
+- (void)darkThemeSwitchChanged:(UIControl<MAToggle> *)sender {
 	BOOL dark = sender.on;
 	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
 		[MATheme sharedTheme].dark = dark;
@@ -143,7 +154,7 @@ typedef NS_ENUM(NSInteger, MAAppearanceSection) {
 	NSInteger cancelIndex = [sheet addButtonWithTitle:MALocalizedString(@"Отмена")];
 	sheet.cancelButtonIndex = cancelIndex;
 
-	[sheet showInView:self.view];
+	MAShowSheet(sheet, self.view, self.sheetAnchor);
 }
 
 - (void)presentWallpaperPickerWithSourceType:(UIImagePickerControllerSourceType)sourceType {
@@ -151,13 +162,14 @@ typedef NS_ENUM(NSInteger, MAAppearanceSection) {
 	picker.sourceType = sourceType;
 	picker.delegate = self;
 	picker.allowsEditing = YES; // даём подрезать/подвинуть фото под экран
-	[self presentViewController:picker animated:YES completion:nil];
+	_photoPresenter = [[MAPhotoPresenter alloc] init];
+	[_photoPresenter showPicker:picker inController:self anchor:self.sheetAnchor];
 }
 
 #pragma mark - UIActionSheetDelegate
 
 - (void)actionSheet:(UIActionSheet *)actionSheet didDismissWithButtonIndex:(NSInteger)buttonIndex {
-	if (actionSheet.tag != kWallpaperSheetTag || buttonIndex == actionSheet.cancelButtonIndex) return;
+	if (actionSheet.tag != kWallpaperSheetTag || buttonIndex < 0 || buttonIndex == actionSheet.cancelButtonIndex) return;
 
 	if (actionSheet.destructiveButtonIndex != -1 && buttonIndex == actionSheet.destructiveButtonIndex) {
 		[[MAWallpaperStore sharedStore] clearWallpaper];
@@ -179,7 +191,7 @@ typedef NS_ENUM(NSInteger, MAAppearanceSection) {
 	// allowsEditing=YES отдаёт и оригинал, и обрезанный кадр — обоям нужен
 	// именно EditedImage, чтобы учесть, как пользователь его подвинул/подрезал.
 	UIImage *image = info[UIImagePickerControllerEditedImage] ?: info[UIImagePickerControllerOriginalImage];
-	[picker dismissViewControllerAnimated:YES completion:nil];
+	[_photoPresenter closePicker:picker];
 	if (image) {
 		[[MAWallpaperStore sharedStore] setWallpaperImage:image];
 		[self.tableView reloadData];
@@ -187,13 +199,17 @@ typedef NS_ENUM(NSInteger, MAAppearanceSection) {
 }
 
 - (void)imagePickerControllerDidCancel:(UIImagePickerController *)picker {
-	[picker dismissViewControllerAnimated:YES completion:nil];
+	[_photoPresenter closePicker:picker];
 }
 
 #pragma mark - UITableViewDelegate
 
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
 	[tableView deselectRowAtIndexPath:indexPath animated:YES];
+	if (indexPath.section == MAAppearanceSectionStyle) {
+		[MATheme sharedTheme].expressive = (indexPath.row == 1);
+		return;
+	}
 	if (indexPath.section != MAAppearanceSectionWallpaper) return;
 	[self presentWallpaperOptions];
 }

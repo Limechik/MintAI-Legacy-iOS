@@ -1,11 +1,10 @@
 #import <UIKit/UIKit.h>
 #import "MAThemedTableViewController.h"
 
-// Категория «Голос»: озвучка ответов встроенным синтезатором VoxSynth —
-// автоозвучка, тембр, скорость, проверка.
+// Диктовка, параметры звонка и независимая озвучка в чате.
 @interface MAVoiceSettingsViewController : MAThemedTableViewController
 
-// Название выбранного тембра для сводки на корневом экране настроек.
+// Название выбранного сервиса или локального тембра для сводки в настройках.
 + (NSString *)summary;
 
 @end

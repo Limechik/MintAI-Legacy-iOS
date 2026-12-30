@@ -63,10 +63,6 @@ typedef NS_ENUM(NSInteger, MAInstructionsRow) {
 	return MAInstructionsRowCount;
 }
 
-- (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
-	return MALocalizedString(@"Текст подмешивается к каждому запросу как системное сообщение, поэтому ИИ следует ему во всех чатах (в ленте оно не показывается). Чем длиннее инструкция, тем больше токенов уходит на каждое сообщение.");
-}
-
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
 	MAInstructionsStore *store = [MAInstructionsStore sharedStore];
 
@@ -75,13 +71,13 @@ typedef NS_ENUM(NSInteger, MAInstructionsRow) {
 		if (!cell) {
 			cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault
 			                              reuseIdentifier:MAThemedReuseID(kInstructionsSwitchCellIdentifier)];
-			UISwitch *toggle = [[UISwitch alloc] init];
+			UIControl<MAToggle> *toggle = MANewToggle();
 			[toggle addTarget:self action:@selector(instructionsSwitchChanged:) forControlEvents:UIControlEventValueChanged];
 			cell.accessoryView = toggle;
 			cell.selectionStyle = UITableViewCellSelectionStyleNone;
 		}
 		cell.textLabel.text = MALocalizedString(@"Использовать инструкцию");
-		((UISwitch *)cell.accessoryView).on = store.enabled;
+		((UIControl<MAToggle> *)cell.accessoryView).on = store.enabled;
 		return cell;
 	}
 
@@ -104,7 +100,7 @@ typedef NS_ENUM(NSInteger, MAInstructionsRow) {
 	return cell;
 }
 
-- (void)instructionsSwitchChanged:(UISwitch *)sender {
+- (void)instructionsSwitchChanged:(UIControl<MAToggle> *)sender {
 	[MAInstructionsStore sharedStore].enabled = sender.on;
 }
 

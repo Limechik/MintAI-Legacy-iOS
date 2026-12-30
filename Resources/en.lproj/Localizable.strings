@@ -15,6 +15,13 @@
 "Сделать фото" = "Take photo";
 "Прикрепить фото из галереи" = "Attach photo from library";
 "Отмена" = "Cancel";
+"Открыть" = "Open";
+"Копировать ссылку" = "Copy link";
+"Копировать" = "Copy";
+"Скопировано" = "Copied";
+"Изображение" = "Image";
+"Загрузить изображение" = "Load image";
+"Код" = "Code";
 "Пустой запрос" = "Empty prompt";
 "Сначала напиши в поле ввода, что за фото нужно." = "First type in the input field what image you want.";
 "Нет провайдера изображений" = "No image provider";
@@ -22,8 +29,8 @@
 "Не удалось сгенерировать изображение" = "Couldn't generate the image";
 "Привет! Я \"%@\"\nНапиши сообщение." = "Hi! I'm \"%@\"\nType a message.";
 "Привет!\nНапиши сообщение." = "Hi!\nType a message.";
-"Выбери провайдера" = "Choose a provider";
 "История чатов" = "Chat history";
+"Выберите беседу слева" = "Select a conversation on the left";
 "Поиск по истории" = "Search history";
 "Ничего не найдено" = "No results found";
 "Пока нет сохранённых бесед.\nНачни чат на вкладке «Chat» —\nон появится здесь автоматически." = "No saved conversations yet.\nStart a chat in the “Chat” tab —\nit will appear here automatically.";
@@ -42,9 +49,7 @@
 "Не удалось скачать изображение" = "Couldn't download the image";
 "Файл по ссылке — не изображение" = "The linked file is not an image";
 "Инструкция" = "Instructions";
-"Например: отвечай кратко и по-русски, обращайся на «ты», не извиняйся без причины." = "For example: keep answers short, be casual with me, and don't apologize without a reason.";
 "Очистить" = "Clear";
-"Укажите базовый URL своего сервера. Сервер должен отвечать в формате OpenAI (/chat/completions или /images/generations)." = "Enter the base URL of your server. The server must respond in the OpenAI format (/chat/completions or /images/generations).";
 "Модель" = "Model";
 "API-ключ" = "API key";
 "Активен" = "Active";
@@ -56,12 +61,17 @@
 "Обычно" = "Normal";
 "Быстро" = "Fast";
 "Провайдеры чата" = "Chat providers";
+"Поиск провайдера" = "Search providers";
+"Поиск модели" = "Search models";
+"Выбрать модель" = "Choose a model";
 "Генерация изображений" = "Image generation";
 "Оформление" = "Appearance";
-"Язык интерфейса приложения. На язык ответов ИИ это не влияет — его можно задать в «Инструкции»." = "Interface language of the app. It doesn't affect the language of the AI's replies — you can set that in “Instructions”.";
-"Текст подмешивается к каждому запросу как системное сообщение, поэтому ИИ следует ему во всех чатах (в ленте оно не показывается). Чем длиннее инструкция, тем больше токенов уходит на каждое сообщение." = "The text is added to every request as a system message, so the AI follows it in all chats (it isn't shown in the conversation). The longer the instructions, the more tokens each message uses.";
-"Фон вкладки «Chat». Пузыри сообщений остаются поверх него." = "Background of the “Chat” tab. Message bubbles stay on top of it.";
-"Отметка галочкой — провайдер, который используется прямо сейчас. Тапни, чтобы задать ключ/URL/модель." = "The checkmark shows the provider in use right now. Tap to set the key/URL/model.";
+"Стиль интерфейса" = "Interface style";
+"Действия" = "Actions";
+"Отправить" = "Send";
+"Классический" = "Classic";
+"Чем помочь?" = "How can I help?";
+"Выберите провайдера" = "Choose a provider";
 "Ключ не задан" = "Key not set";
 "URL не задан" = "URL not set";
 "Настроено" = "Configured";
@@ -71,7 +81,6 @@
 "Озвучивать все ответы" = "Read all replies aloud";
 "Скорость речи" = "Speech rate";
 "Проверить озвучку" = "Test speech";
-"Встроенный синтезатор VoxSynth" = "Built-in VoxSynth synthesizer";
 "Обои чата" = "Chat wallpaper";
 "Своя картинка" = "Custom image";
 "Стандартный фон" = "Default background";
@@ -99,7 +108,58 @@
 "Не выбран" = "Not selected";
 "Озвучка ответов" = "Spoken replies";
 "Микрофон" = "Microphone";
-"Ответы озвучивает встроенный синтезатор VoxSynth: русская речь, цифры читаются словами, латиница — транслитом. Работает без сервера, ключей и интернета; голос заметно роботизированный." = "Replies are read aloud by the built-in VoxSynth synthesizer: Russian speech, digits are read as words, Latin text is transliterated. Works without a server, keys or internet; the voice sounds noticeably robotic.";
+"Остановить" = "Stop";
+"Остановить ответ" = "Stop response";
+"Потоковый ответ" = "Stream replies";
+"Поток ответа прерван" = "Response stream interrupted";
+"Запись" = "Recording";
+"Запись прервана" = "Recording interrupted";
+"Распознаю…" = "Transcribing…";
+"Голосовой ввод" = "Dictation";
+"Звонок" = "Call";
+"Голосовой звонок" = "Voice call";
+"Настройки" = "Settings";
+"Назад" = "Back";
+"Завершить звонок" = "End call";
+"Начать разговор" = "Start talking";
+"Пауза" = "Pause";
+"На паузе" = "Paused";
+"Нажмите микрофон или волну" = "Tap the microphone or wave";
+"Слушаю" = "Listening";
+"После паузы фраза отправится в чат" = "Pause to send your message";
+"Слышу вас" = "Hearing you";
+"Коснитесь волны, чтобы отправить" = "Tap the wave to send";
+"Готовлю ответ…" = "Thinking…";
+"Озвучиваю…" = "Preparing voice…";
+"Говорю" = "Speaking";
+"Коснитесь волны, чтобы перебить" = "Tap the wave to interrupt";
+"В настройках звонка выберите модель чата и укажите ключ провайдера." = "Choose a chat model and set the provider key in call settings.";
+"Модель не вернула текст" = "The model returned no text";
+"Проверьте API-ключ %@ в настройках голоса." = "Check your %@ API key in Voice settings.";
+"Проверьте идентификатор голоса и название модели." = "Check the voice ID and model name.";
+"Не удалось подготовить озвучку" = "Could not prepare speech";
+"Не удалось воспроизвести ответ" = "Could not play the reply";
+"Озвучка в чате" = "Chat speech";
+"Синтезатор" = "Speech engine";
+"Скопировать из звонка" = "Copy call settings";
+"Модель чата" = "Chat model";
+"Пауза до отправки" = "Pause before sending";
+"Чувствительность" = "Sensitivity";
+"Озвучка звонка" = "Call voice";
+"Модель голоса" = "Voice model";
+"Проверить голос звонка" = "Preview call voice";
+"0,65 с" = "0.65 s";
+"1,1 с" = "1.1 s";
+"1,8 с" = "1.8 s";
+"Низкая" = "Low";
+"Средняя" = "Medium";
+"Высокая" = "High";
+"Язык диктовки" = "Dictation language";
+"Русский" = "Russian";
+"Английский" = "English";
+"Сервер" = "Server";
+"Укажите HTTPS-адрес сервера распознавания" = "Enter an HTTPS address for the transcription server";
+"Слишком короткая запись. Говорите хотя бы секунду." = "Recording too short. Speak for at least one second.";
 "Сервер нужен только микрофону в чате: он отправляет запись на распознавание (Whisper). Если ключ пустой, а URL — api.openai.com, берётся ключ чата OpenAI. Бесплатный вариант — Groq: https://api.groq.com/openai/v1, модель whisper-large-v3." = "A server is only needed for the microphone in the chat: it sends the recording for recognition (Whisper). If the key is empty and the URL is api.openai.com, the OpenAI chat key is used. A free option is Groq: https://api.groq.com/openai/v1, model whisper-large-v3.";
 
 /* Settings → Оформление: тема */
@@ -108,10 +168,8 @@
 "Тёмная тема" = "Dark theme";
 "Тёмная" = "Dark";
 "Светлая" = "Light";
-"Тёмное оформление всего приложения. Обои чата остаются как есть." = "Dark appearance for the whole app. Chat wallpaper stays as it is.";
 
 /* OpenRouter: генерация изображений */
-"Нужна модель с генерацией изображений, например google/gemini-2.5-flash-image или openai/gpt-image-2. Полный список: openrouter.ai/models?output_modalities=image" = "Use a model with image output, e.g. google/gemini-2.5-flash-image or openai/gpt-image-2. Full list: openrouter.ai/models?output_modalities=image";
 
 /* Распознавание речи на устройстве */
 "Распознавание" = "Recognition";
@@ -120,11 +178,9 @@
 "Модель на устройстве" = "On-device model";
 "Установлена" = "Installed";
 "Не установлена" = "Not installed";
-"Распознавание на устройстве работает без сети. Это экспериментальный режим: движок пока в разработке, файл модели нужно положить в Documents/stt/model.bin." = "On-device recognition works without a network. This is an experimental mode: the engine is still in development, and the model file must be placed at Documents/stt/model.bin.";
 "Модель распознавания не установлена — см. Settings → Голос" = "The recognition model is not installed — see Settings → Voice";
 "Модель распознавания не установлена" = "The recognition model is not installed";
 "Файл модели распознавания повреждён" = "The recognition model file is damaged";
-"Движок распознавания на устройстве пока в разработке" = "The on-device recognition engine is still in development";
 "Не хватило памяти для распознавания" = "Not enough memory for recognition";
 "Распознавание отменено" = "Recognition cancelled";
 "Не удалось прочитать запись" = "Couldn't read the recording";
@@ -133,16 +189,12 @@
 "Автор" = "Author";
 
 /* Локальные нейросети (Local LLM) */
-"Укажите адрес сервера в вашей Wi-Fi сети, например http://192.168.0.5:11434/v1. Ollama: запускайте с OLLAMA_HOST=0.0.0.0. LM Studio: включите «Serve on Local Network». Ключ нужен, только если сервер защищён." = "Enter the address of the server on your Wi-Fi network, e.g. http://192.168.0.5:11434/v1. Ollama: start it with OLLAMA_HOST=0.0.0.0. LM Studio: turn on “Serve on Local Network”. A key is only needed if the server is protected.";
-"API-ключ (необязательно)" = "API key (optional)";
 "Выбрать пресет сервера" = "Choose server preset";
 "Пресет сервера" = "Server preset";
 "Проверить подключение и выбрать модель" = "Test connection & choose model";
 "Подключение…" = "Connecting…";
 "Модели" = "Models";
-"Сначала укажите адрес сервера." = "Enter the server address first.";
 "Модели не найдены" = "No models found";
-"Сервер отвечает, но список моделей пуст. Загрузите модель на сервере (например, ollama pull) и повторите." = "The server responds, but its model list is empty. Download a model on the server (e.g. ollama pull) and try again.";
 "Не удалось подключиться к серверу. Проверьте: сервер запущен, iPhone и ПК в одной Wi-Fi сети, адрес указан как http://IP:порт/v1, брандмауэр пропускает порт." = "Couldn't connect to the server. Check that it is running, the iPhone and PC are on the same Wi-Fi network, the address looks like http://IP:port/v1, and the firewall allows the port.";
 "Сервер слишком долго отвечает. Возможно, модель ещё загружается или она слишком тяжёлая для этого ПК. Попробуйте ещё раз." = "The server is taking too long to respond. The model may still be loading, or it may be too heavy for this PC. Try again.";
 
@@ -150,7 +202,6 @@
 "Приватность" = "Privacy";
 "Режим инкогнито" = "Incognito mode";
 "Режим инкогнито: беседа не сохраняется" = "Incognito mode: this chat isn't saved";
-"В режиме инкогнито новые беседы не сохраняются в историю. Уже сохранённые беседы остаются на месте. Запросы по-прежнему отправляются выбранному провайдеру." = "In incognito mode, new chats aren't saved to history. Chats that are already saved stay where they are. Requests are still sent to the selected provider.";
 
 /* Блокировка PIN-кодом */
 "Блокировка PIN-кодом" = "PIN lock";
@@ -169,9 +220,9 @@
 "Неверный PIN-код" = "Wrong PIN";
 "PIN-коды не совпали. Попробуйте ещё раз." = "PINs don't match. Try again.";
 "Слишком много попыток. Повторите через %@" = "Too many attempts. Try again in %@";
-"PIN-код закрывает вход в приложение и защищает ключ шифрования. Короткий PIN можно подобрать, а если вы его забудете, восстановить данные не получится: придётся переустановить приложение." = "The PIN locks access to the app and protects the encryption key. A short PIN can be guessed, and if you forget it your data can't be recovered: you'll have to reinstall the app.";
 
-/* Шифрование */
-"Шифрование данных" = "Data encryption";
-"Недоступно" = "Unavailable";
-"История чатов и API-ключи шифруются алгоритмом AES-256." = "Chat history and API keys are encrypted with AES-256.";
+"Адрес сервера не указан." = "Server address is missing.";
+"Не удалось проверить сертификат. Проверьте дату и время на устройстве." = "Certificate verification failed. Check your device date and time.";
+"Не удалось установить соединение TLS. Проверьте доступ к серверу из другой сети." = "TLS connection failed. Try connecting to the server from another network.";
+
+"Список моделей пуст." = "The model list is empty.";

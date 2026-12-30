@@ -1,4 +1,5 @@
 #import "MAVoiceService.h"
+#import "MACallOptions.h"
 #import "MALocalization.h"
 #import "MAHTTPClient.h"
 #import "MAProviderRegistry.h"
@@ -13,7 +14,8 @@ NSString *const MAVoiceStateDidChangeNotification = @"MAVoiceStateDidChangeNotif
 static NSString *const kAutoSpeakDefaultsKey = @"MAVoiceAutoSpeak";
 static NSString *const kVoiceStyleDefaultsKey = @"MAVoiceStyle";
 static NSString *const kSpeechRateDefaultsKey = @"MASpeechRate";
-static NSString *const kSTTModeDefaultsKey = @"MASTTMode";
+// Старые версии не показывали переключатель, сервер включается только явно.
+static NSString *const kSTTModeDefaultsKey = @"MADictationMode";
 static const NSUInteger kMaxSpeechLength = 6000;
 
 #pragma mark - Подготовка текста для озвучки
@@ -40,7 +42,9 @@ static NSString *MACleanTextForSpeech(NSString *text) {
 
 	NSString *trimmed = [result stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
 	if (trimmed.length > kMaxSpeechLength) {
-		trimmed = [trimmed substringToIndex:kMaxSpeechLength];
+		// Не разделяем составные символы на границе JSON-запроса.
+		NSRange boundary = [trimmed rangeOfComposedCharacterSequenceAtIndex:kMaxSpeechLength];
+		trimmed = [trimmed substringToIndex:boundary.location];
 	}
 	return trimmed;
 }
@@ -53,7 +57,9 @@ static NSError *MAVoiceError(NSString *message) {
 
 #pragma mark -
 
-@interface MAVoiceService () <AVAudioPlayerDelegate>
+@interface MAVoiceService () <AVAudioPlayerDelegate, AVAudioRecorderDelegate>
+@property (nonatomic, strong) id<MACancellableRequest> transcription;
+@property (nonatomic, strong) id<MACancellableRequest> synthesisRequest;
 @property (nonatomic, strong, readwrite) MAVoiceProvider *sttProvider;
 @property (nonatomic, assign, readwrite, getter=isRecording) BOOL recording;
 @property (nonatomic, assign, readwrite, getter=isSpeaking) BOOL speaking;
@@ -65,7 +71,7 @@ static NSError *MAVoiceError(NSString *message) {
 @property (nonatomic, strong) dispatch_queue_t synthQueue;      // serial: куски синтезируются строго по порядку
 @property (nonatomic, assign) NSUInteger speechGeneration;      // отбрасывает результаты устаревшей озвучки
 @property (nonatomic, strong) NSMutableData *currentCancelFlag; // int-флаг отмены, его читает C-код синтеза
-@property (nonatomic, strong) NSMutableArray *playQueue;        // готовые WAV, ждущие своей очереди
+@property (nonatomic, strong) NSMutableArray *playQueue;        // готовые WAV или MP3
 @property (nonatomic, assign) BOOL synthesisFinished;
 @property (nonatomic, strong) AVAudioPlayer *player;
 @end
@@ -97,6 +103,14 @@ static NSError *MAVoiceError(NSString *message) {
 
 #pragma mark - Настройки
 
+- (NSString *)dictationLanguage {
+	return [[NSUserDefaults standardUserDefaults] stringForKey:@"MADictationLanguage"] ?: @"ru";
+}
+
+- (void)setDictationLanguage:(NSString *)language {
+	[[NSUserDefaults standardUserDefaults] setObject:language ?: @"" forKey:@"MADictationLanguage"];
+}
+
 // По умолчанию озвучиваем все ответы — ради этого голосовой режим и нужен.
 - (BOOL)autoSpeak {
 	NSNumber *saved = [[NSUserDefaults standardUserDefaults] objectForKey:kAutoSpeakDefaultsKey];
@@ -109,8 +123,9 @@ static NSError *MAVoiceError(NSString *message) {
 }
 
 - (MAVoiceSTTMode)sttMode {
+	if (![[NSUserDefaults standardUserDefaults] objectForKey:kSTTModeDefaultsKey]) return MAVoiceSTTModeOnDevice;
 	NSInteger saved = [[NSUserDefaults standardUserDefaults] integerForKey:kSTTModeDefaultsKey];
-	return saved == MAVoiceSTTModeOnDevice ? MAVoiceSTTModeOnDevice : MAVoiceSTTModeServer;
+	return saved == MAVoiceSTTModeServer ? MAVoiceSTTModeServer : MAVoiceSTTModeOnDevice;
 }
 
 - (void)setSttMode:(MAVoiceSTTMode)sttMode {
@@ -157,7 +172,10 @@ static NSError *MAVoiceError(NSString *message) {
 - (NSString *)effectiveAPIKeyForProvider:(MAVoiceProvider *)provider {
 	if (provider.apiKey.length > 0) return provider.apiKey;
 
-	if ([provider.baseURLString rangeOfString:@"api.openai.com"].location != NSNotFound) {
+	NSURL *url = [NSURL URLWithString:provider.baseURLString];
+	if ([url.scheme.lowercaseString isEqualToString:@"https"] &&
+	    [url.host.lowercaseString isEqualToString:@"api.openai.com"] &&
+	    !url.user && !url.password && (!url.port || url.port.integerValue == 443)) {
 		id<MAProvider> openAI = [[MAProviderRegistry sharedRegistry] providerWithIdentifier:@"openai"];
 		if (openAI.apiKey.length > 0) return openAI.apiKey;
 	}
@@ -185,19 +203,20 @@ static NSError *MAVoiceError(NSString *message) {
 			return errorObj[@"message"];
 		}
 		if ([errorObj isKindOfClass:[NSString class]]) return errorObj;
+		id detail = json[@"detail"];
+		if ([detail isKindOfClass:[NSDictionary class]]) detail = detail[@"message"];
+		if ([detail isKindOfClass:[NSString class]] && [detail length]) return detail;
+		if ([json[@"message"] isKindOfClass:[NSString class]]) return json[@"message"];
 	}
 	return [NSHTTPURLResponse localizedStringForStatusCode:statusCode];
 }
 
 #pragma mark - Аудиосессия
 
-// PlayAndRecord + принудительный динамик: иначе после записи звук идёт в
-// разговорный динамик (у уха) и слышен очень тихо. Работает и для записи, и
-// для озвучки.
+// Без гарнитуры используем громкую связь. Подключённые наушники имеют приоритет.
 - (void)activateAudioSession {
 	AVAudioSession *session = [AVAudioSession sharedInstance];
-	[session setCategory:AVAudioSessionCategoryPlayAndRecord error:nil];
-	[session overrideOutputAudioPort:AVAudioSessionPortOverrideSpeaker error:nil];
+	[session setCategory:AVAudioSessionCategoryPlayAndRecord withOptions:AVAudioSessionCategoryOptionDefaultToSpeaker error:nil];
 	[session setActive:YES error:nil];
 }
 
@@ -299,12 +318,61 @@ static NSData *MAWavDataFromSamples(const short *samples, size_t count, int samp
 	}
 }
 
+- (BOOL)playingAudio {
+	return self.player.playing;
+}
+
+- (float)playbackLevel {
+	if (!self.player.playing) return 0;
+	[self.player updateMeters];
+	return MAX(0.f, MIN(1.f, ([self.player averagePowerForChannel:0] + 45.f) / 45.f));
+}
+
 - (void)speakText:(NSString *)text {
-	NSString *clean = MACleanTextForSpeech(text);
-	if (clean.length == 0) return;
+	[self synthesizeText:text options:[MASpeechOptions chat]];
+}
 
+- (void)speakCallText:(NSString *)text {
+	[self synthesizeText:text options:[MACallOptions shared]];
+}
+
+- (void)synthesizeText:(NSString *)text options:(MASpeechOptions *)options {
+	if (self.recording) return;
 	[self stopSpeaking];
+	NSString *clean = MACleanTextForSpeech(text);
+	if (!clean.length) return;
+	if (options.voice == MATTSVox) {
+		[self speakLocally:clean];
+		return;
+	}
+	NSString *provider = options.voiceName;
+	NSURLRequest *request = [options requestForText:clean];
+	if (!request) {
+		[self reportError:[options configurationError] ?: MALocalizedString(@"Не удалось подготовить озвучку")];
+		return;
+	}
+	self.speaking = YES;
+	self.synthesisFinished = NO;
+	NSUInteger generation = self.speechGeneration;
+	[self postStateChange];
+	self.synthesisRequest = [MAHTTPClient sendVoiceRequest:request completion:^(NSURLResponse *response, NSData *data, NSError *error) {
+		if (generation != self.speechGeneration) return;
+		self.synthesisRequest = nil;
+		NSInteger status = [response isKindOfClass:[NSHTTPURLResponse class]] ? [(NSHTTPURLResponse *)response statusCode] : 0;
+		if (error || status != 200 || !data.length || [response.MIMEType isEqualToString:@"application/json"]) {
+			NSString *reason = error.localizedDescription ?: [self errorMessageFromData:data statusCode:status];
+			[self stopSpeaking];
+			[self reportError:[NSString stringWithFormat:@"%@ · %@", provider, reason]];
+			return;
+		}
+		[self activateAudioSession];
+		self.synthesisFinished = YES;
+		[self.playQueue addObject:data];
+		[self playNextIfIdle];
+	}];
+}
 
+- (void)speakLocally:(NSString *)clean {
 	[self activateAudioSession];
 
 	NSUInteger generation = self.speechGeneration;
@@ -374,20 +442,23 @@ static NSData *MAWavDataFromSamples(const short *samples, size_t count, int samp
 		return;
 	}
 
-	NSData *wav = self.playQueue[0];
+	NSData *audio = self.playQueue[0];
 	[self.playQueue removeObjectAtIndex:0];
 
 	NSError *error = nil;
-	AVAudioPlayer *player = [[AVAudioPlayer alloc] initWithData:wav error:&error];
+	AVAudioPlayer *player = [[AVAudioPlayer alloc] initWithData:audio error:&error];
 	if (!player) {
 		[self reportError:[NSString stringWithFormat:MALocalizedString(@"Не удалось воспроизвести звук: %@"), error.localizedDescription ?: MALocalizedString(@"неизвестная ошибка")]];
 		[self stopSpeaking];
 		return;
 	}
 	player.delegate = self;
+	player.meteringEnabled = YES;
 	self.player = player;
-	[player prepareToPlay];
-	[player play];
+	if (![player prepareToPlay] || ![player play]) {
+		[self stopSpeaking];
+		[self reportError:MALocalizedString(@"Не удалось воспроизвести ответ")];
+	}
 }
 
 - (void)finishIfDone {
@@ -408,12 +479,14 @@ static NSData *MAWavDataFromSamples(const short *samples, size_t count, int samp
 
 - (void)audioPlayerDecodeErrorDidOccur:(AVAudioPlayer *)player error:(NSError *)error {
 	if (player != self.player) return;
-	self.player = nil;
-	[self playNextIfIdle];
+	[self stopSpeaking];
+	[self reportError:error.localizedDescription ?: MALocalizedString(@"Не удалось воспроизвести ответ")];
 }
 
 - (void)stopSpeaking {
 	self.speechGeneration++; // отбрасывает всё, что синтез ещё пришлёт на main
+	[self.synthesisRequest cancel];
+	self.synthesisRequest = nil;
 
 	if (self.currentCancelFlag) {
 		*(volatile int *)self.currentCancelFlag.mutableBytes = 1; // прерывает идущий синтез
@@ -436,6 +509,36 @@ static NSData *MAWavDataFromSamples(const short *samples, size_t count, int samp
 
 #pragma mark - Запись и распознавание
 
+- (NSTimeInterval)recordingDuration {
+	return self.recorder.currentTime;
+}
+
+- (float)recordingLevel {
+	if (!self.recording) return 0;
+	[self.recorder updateMeters];
+	return MAX(0.f, MIN(1.f, ([self.recorder averagePowerForChannel:0] + 55.f) / 55.f));
+}
+
+- (void)cancelTranscription {
+	[[MAOnDeviceRecognizer sharedRecognizer] cancel];
+	[self.transcription cancel];
+	self.transcription = nil;
+}
+
+- (void)audioRecorderDidFinishRecording:(AVAudioRecorder *)recorder successfully:(BOOL)flag {
+	if (recorder != self.recorder) return;
+	[self cancelRecording];
+	if (self.errorHandler) self.errorHandler(MALocalizedString(@"Запись прервана"));
+}
+
+- (void)audioRecorderEncodeErrorDidOccur:(AVAudioRecorder *)recorder error:(NSError *)error {
+	[self audioRecorderDidFinishRecording:recorder successfully:NO];
+}
+
+- (void)audioRecorderBeginInterruption:(AVAudioRecorder *)recorder {
+	if (recorder == self.recorder) [self cancelRecording];
+}
+
 - (void)startRecordingWithCompletion:(void (^)(NSError *))completion {
 	if (self.recording) {
 		if (completion) completion(nil);
@@ -446,19 +549,26 @@ static NSData *MAWavDataFromSamples(const short *samples, size_t count, int samp
 	BOOL local = (self.sttMode == MAVoiceSTTModeOnDevice);
 	if (local) {
 		if (![[MAOnDeviceRecognizer sharedRecognizer] isModelInstalled]) {
-			if (completion) completion(MAVoiceError(MALocalizedString(@"Модель распознавания не установлена — см. Settings → Голос")));
+			if (completion) completion(MAVoiceError(MALocalizedString(@"Модель распознавания не установлена")));
 			return;
 		}
 	} else if (![self isProviderUsable:self.sttProvider]) {
 		if (completion) completion(MAVoiceError(MALocalizedString(@"Задай ключ распознавания речи в Settings → Голос")));
 		return;
+	} else {
+		NSURL *url = [self endpointURLForProvider:self.sttProvider path:@"/audio/transcriptions"];
+		if (!url.host.length || ![url.scheme.lowercaseString isEqualToString:@"https"] ||
+		    url.user || url.password || url.query || url.fragment) {
+			if (completion) completion(MAVoiceError(MALocalizedString(@"Укажите HTTPS-адрес сервера распознавания")));
+			return;
+		}
 	}
 
 	[self activateAudioSession];
 
 	// Локальному движку нужен несжатый PCM 16 кГц; серверу хватает компактного AAC.
-	NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:(local ? @"mintai-voice.wav" : @"mintai-voice.m4a")];
-	[[NSFileManager defaultManager] removeItemAtPath:path error:nil];
+	NSString *filename = [[[NSUUID UUID] UUIDString] stringByAppendingPathExtension:local ? @"wav" : @"m4a"];
+	NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:filename];
 
 	NSDictionary *settings = local ? @{
 		AVFormatIDKey: @(kAudioFormatLinearPCM),
@@ -479,7 +589,11 @@ static NSData *MAWavDataFromSamples(const short *samples, size_t count, int samp
 	AVAudioRecorder *recorder = [[AVAudioRecorder alloc] initWithURL:[NSURL fileURLWithPath:path]
 	                                                         settings:settings
 	                                                            error:&error];
+	recorder.meteringEnabled = YES;
+	recorder.delegate = self;
 	if (!recorder || ![recorder prepareToRecord] || ![recorder record]) {
+		[[NSFileManager defaultManager] removeItemAtPath:path error:nil];
+		[[AVAudioSession sharedInstance] setActive:NO error:nil];
 		if (completion) completion(error ?: MAVoiceError(MALocalizedString(@"Не удалось начать запись (проверь доступ к микрофону)")));
 		return;
 	}
@@ -494,10 +608,13 @@ static NSData *MAWavDataFromSamples(const short *samples, size_t count, int samp
 
 - (void)cancelRecording {
 	if (!self.recording) return;
+	self.recorder.delegate = nil;
 	[self.recorder stop];
 	self.recorder = nil;
+	[[AVAudioSession sharedInstance] setActive:NO error:nil];
 	self.recording = NO;
 	if (self.recordingPath) [[NSFileManager defaultManager] removeItemAtPath:self.recordingPath error:nil];
+	self.recordingPath = nil;
 	[self postStateChange];
 }
 
@@ -508,20 +625,23 @@ static NSData *MAWavDataFromSamples(const short *samples, size_t count, int samp
 	}
 
 	NSTimeInterval duration = self.recorder.currentTime;
+	self.recorder.delegate = nil;
 	[self.recorder stop];
 	self.recorder = nil;
+	[[AVAudioSession sharedInstance] setActive:NO error:nil];
 	self.recording = NO;
 	[self postStateChange];
 
 	NSString *path = self.recordingPath;
+	self.recordingPath = nil;
 
 	if (self.recordingIsLocal) {
 		if (duration < 0.6) {
 			if (path) [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
-			if (completion) completion(nil, MAVoiceError(MALocalizedString(@"Слишком короткая запись — удерживай дольше")));
+			if (completion) completion(nil, MAVoiceError(MALocalizedString(@"Слишком короткая запись. Говорите хотя бы секунду.")));
 			return;
 		}
-		[[MAOnDeviceRecognizer sharedRecognizer] transcribeWAVAtPath:path completion:^(NSString *text, NSError *error) {
+		[[MAOnDeviceRecognizer sharedRecognizer] transcribeWAVAtPath:path language:self.dictationLanguage completion:^(NSString *text, NSError *error) {
 			if (path) [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
 			if (completion) completion(text, error);
 		}];
@@ -532,7 +652,7 @@ static NSData *MAWavDataFromSamples(const short *samples, size_t count, int samp
 	if (path) [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
 
 	if (duration < 0.6 || audio.length == 0) {
-		if (completion) completion(nil, MAVoiceError(MALocalizedString(@"Слишком короткая запись — удерживай дольше")));
+		if (completion) completion(nil, MAVoiceError(MALocalizedString(@"Слишком короткая запись. Говорите хотя бы секунду.")));
 		return;
 	}
 
@@ -555,6 +675,7 @@ static NSData *MAWavDataFromSamples(const short *samples, size_t count, int samp
 
 	appendField(@"model", self.sttProvider.model.length ? self.sttProvider.model : @"whisper-1");
 	appendField(@"response_format", @"json");
+	if (self.dictationLanguage.length) appendField(@"language", self.dictationLanguage);
 	appendString([NSString stringWithFormat:@"--%@\r\nContent-Disposition: form-data; name=\"file\"; filename=\"voice.m4a\"\r\nContent-Type: audio/m4a\r\n\r\n", boundary]);
 	[body appendData:audio];
 	appendString([NSString stringWithFormat:@"\r\n--%@--\r\n", boundary]);
@@ -569,7 +690,8 @@ static NSData *MAWavDataFromSamples(const short *samples, size_t count, int samp
 		[request setValue:[NSString stringWithFormat:@"Bearer %@", key] forHTTPHeaderField:@"Authorization"];
 	}
 
-	[MAHTTPClient sendAsynchronousRequest:request completion:^(NSURLResponse *response, NSData *data, NSError *error) {
+	self.transcription = [MAHTTPClient sendVoiceRequest:request completion:^(NSURLResponse *response, NSData *data, NSError *error) {
+		self.transcription = nil;
 		if (error) {
 			if (completion) completion(nil, error);
 			return;

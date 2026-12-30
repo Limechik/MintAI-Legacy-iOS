@@ -1,5 +1,7 @@
 #import "MAThemedTableViewController.h"
 #import "MATheme.h"
+#import "MAMaterialMotion.h"
+#import <QuartzCore/QuartzCore.h>
 
 static const NSInteger kCheckmarkViewTag = 0x4D43;
 static const CGFloat kGroupedTextInset = 20;   // отступ подписей секций от края (как у штатных)
@@ -42,6 +44,20 @@ typedef NS_ENUM(NSInteger, MACellPosition) {
 
 	BOOL roundTop = (self.position == MACellPositionSingle || self.position == MACellPositionTop);
 	BOOL roundBottom = (self.position == MACellPositionSingle || self.position == MACellPositionBottom);
+	if ([MATheme sharedTheme].expressive) {
+		CGRect tile = CGRectInset(bounds, 6, 1);
+		if (CGRectIsEmpty(tile)) return;
+		CGFloat r = MIN(20, tile.size.height * 0.5);
+		UIBezierPath *path = [UIBezierPath bezierPathWithRoundedRect:tile cornerRadius:5];
+		if (roundTop || roundBottom) {
+			UIRectCorner ends = (roundTop ? UIRectCornerTopLeft | UIRectCornerTopRight : 0)
+				| (roundBottom ? UIRectCornerBottomLeft | UIRectCornerBottomRight : 0);
+			[[UIBezierPath bezierPathWithRoundedRect:tile byRoundingCorners:ends cornerRadii:CGSizeMake(r, r)] addClip];
+		}
+		[self.fillColor setFill];
+		[path fill];
+		return;
+	}
 
 	// У средних и нижних ячеек верхнюю линию уводим за край: её уже нарисовала
 	// нижняя линия ячейки выше — иначе разделитель вышел бы вдвое толще.
@@ -69,8 +85,9 @@ typedef NS_ENUM(NSInteger, MACellPosition) {
 
 static UIImage *MACheckmarkImage(UIColor *color) {
 	static UIImage *cached = nil;
-	static dispatch_once_t onceToken;
-	dispatch_once(&onceToken, ^{
+	static UIColor *lastColor;
+	if (![color isEqual:lastColor]) {
+		lastColor = color;
 		CGSize size = CGSizeMake(18, 14);
 		UIGraphicsBeginImageContextWithOptions(size, NO, 0.0);
 		UIBezierPath *path = [UIBezierPath bezierPath];
@@ -84,13 +101,78 @@ static UIImage *MACheckmarkImage(UIColor *color) {
 		[path stroke];
 		cached = UIGraphicsGetImageFromCurrentImageContext();
 		UIGraphicsEndImageContext();
-	});
+	}
 	return cached;
 }
 
 #pragma mark - Контроллер
 
-@implementation MAThemedTableViewController
+@implementation MAThemedTableViewController {
+	__weak UISearchBar *_querySource;
+}
+
+// Keep the UISearchBar as the source of the query for both styles.
+- (void)installSearchHeader:(UISearchBar *)bar {
+	if (!bar) return;
+	_querySource = bar;
+	MATheme *theme = [MATheme sharedTheme];
+	if (!theme.expressive) {
+		[theme applyToSearchBar:bar];
+		if (self.tableView.tableHeaderView != bar) self.tableView.tableHeaderView = bar;
+		return;
+	}
+	UIView *header = [[UIView alloc] initWithFrame:CGRectMake(0, 0, self.tableView.bounds.size.width, 56)];
+	header.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+	header.backgroundColor = theme.backgroundColor;
+	UITextField *field = [[UITextField alloc] initWithFrame:CGRectInset(header.bounds, 12, 6)];
+	field.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+	field.backgroundColor = theme.cellBackgroundColor;
+	field.layer.cornerRadius = 22;
+	field.textColor = theme.primaryTextColor;
+	field.font = [UIFont systemFontOfSize:16];
+	field.keyboardAppearance = theme.keyboardAppearance;
+	field.autocapitalizationType = UITextAutocapitalizationTypeNone;
+	field.autocorrectionType = UITextAutocorrectionTypeNo;
+	field.returnKeyType = UIReturnKeySearch;
+	field.clearButtonMode = UITextFieldViewModeWhileEditing;
+	field.contentVerticalAlignment = UIControlContentVerticalAlignmentCenter;
+	field.text = bar.text;
+	field.accessibilityLabel = bar.placeholder ?: bar.accessibilityLabel;
+	field.attributedPlaceholder = [[NSAttributedString alloc] initWithString:field.accessibilityLabel ?: @""
+		attributes:@{NSForegroundColorAttributeName:theme.secondaryTextColor}];
+	UIGraphicsBeginImageContextWithOptions(CGSizeMake(42, 24), NO, 0);
+	UIBezierPath *path = [UIBezierPath bezierPathWithOvalInRect:CGRectMake(14, 3, 13, 13)];
+	[path moveToPoint:CGPointMake(25, 14)];
+	[path addLineToPoint:CGPointMake(31, 20)];
+	path.lineWidth = 2;
+	path.lineCapStyle = kCGLineCapRound;
+	[theme.secondaryTextColor setStroke];
+	[path stroke];
+	field.leftView = [[UIImageView alloc] initWithImage:UIGraphicsGetImageFromCurrentImageContext()];
+	UIGraphicsEndImageContext();
+	field.leftViewMode = UITextFieldViewModeAlways;
+	[field addTarget:self action:@selector(materialQueryChanged:) forControlEvents:UIControlEventEditingChanged];
+	[field addTarget:field action:@selector(resignFirstResponder) forControlEvents:UIControlEventEditingDidEndOnExit];
+	[header addSubview:field];
+	self.tableView.tableHeaderView = header;
+}
+
+- (void)materialQueryChanged:(UITextField *)field {
+	UISearchBar *bar = _querySource;
+	bar.text = field.text;
+	if ([bar.delegate respondsToSelector:@selector(searchBar:textDidChange:)])
+		[bar.delegate searchBar:bar textDidChange:field.text];
+}
+
+- (void)tableView:(UITableView *)tableView didHighlightRowAtIndexPath:(NSIndexPath *)indexPath {
+	UITableViewCell *cell = [tableView cellForRowAtIndexPath:indexPath];
+	if (cell.selectionStyle != UITableViewCellSelectionStyleNone) [MAMaterialMotion press:cell];
+}
+
+- (NSIndexPath *)tableView:(UITableView *)tableView willSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+	self.sheetAnchor = [tableView cellForRowAtIndexPath:indexPath];
+	return indexPath;
+}
 
 - (void)viewDidLoad {
 	[super viewDidLoad];
@@ -107,6 +189,7 @@ static UIImage *MACheckmarkImage(UIColor *color) {
 
 - (void)ma_themeDidChange:(NSNotification *)notification {
 	[self ma_applyTableTheme];
+	if (_querySource) [self installSearchHeader:_querySource];
 	[self.tableView reloadData];
 }
 
@@ -118,7 +201,8 @@ static UIImage *MACheckmarkImage(UIColor *color) {
 		tableView.backgroundView = nil; // иначе штатный фон перекроет цвет
 		tableView.backgroundColor = theme.groupedBackgroundColor;
 		// В тёмной теме разделители рисует фон ячейки (см. MAGroupedCellBackgroundView).
-		tableView.separatorStyle = theme.dark ? UITableViewCellSeparatorStyleNone : UITableViewCellSeparatorStyleSingleLine;
+		tableView.separatorStyle = (theme.dark || theme.expressive) ? UITableViewCellSeparatorStyleNone : UITableViewCellSeparatorStyleSingleLine;
+		tableView.rowHeight = theme.expressive ? 56 : 44;
 	} else {
 		tableView.backgroundColor = theme.backgroundColor;
 		tableView.separatorColor = theme.separatorColor;
@@ -130,9 +214,16 @@ static UIImage *MACheckmarkImage(UIColor *color) {
 - (void)tableView:(UITableView *)tableView willDisplayCell:(UITableViewCell *)cell forRowAtIndexPath:(NSIndexPath *)indexPath {
 	MATheme *theme = [MATheme sharedTheme];
 	BOOL grouped = (tableView.style == UITableViewStyleGrouped);
+	if (theme.expressive && [cell.accessoryView conformsToProtocol:@protocol(MAToggle)]) {
+		cell.accessoryView.accessibilityLabel = cell.textLabel.text;
+	}
 
 	// Светлая grouped-таблица — штатный вид iOS 6, как раньше, ничего не трогаем.
-	if (grouped && !theme.dark) return;
+	if (grouped && !theme.dark && !theme.expressive) return;
+	if (grouped && theme.expressive) {
+		cell.textLabel.font = [UIFont systemFontOfSize:16];
+		cell.detailTextLabel.font = [UIFont systemFontOfSize:14];
+	}
 
 	cell.textLabel.textColor = theme.primaryTextColor;
 	cell.textLabel.backgroundColor = [UIColor clearColor];
@@ -144,7 +235,7 @@ static UIImage *MACheckmarkImage(UIColor *color) {
 	} else {
 		// Plain-таблица: ячейки общие для обеих тем, поэтому цвета ставим явно и в светлой.
 		cell.backgroundColor = theme.cellBackgroundColor;
-		if (theme.dark) {
+		if (theme.dark || theme.expressive) {
 			UIView *selected = [[UIView alloc] init];
 			selected.backgroundColor = theme.cellSelectedColor;
 			cell.selectedBackgroundView = selected;
@@ -189,7 +280,7 @@ static UIImage *MACheckmarkImage(UIColor *color) {
 - (void)ma_styleAccessoryOfCell:(UITableViewCell *)cell theme:(MATheme *)theme {
 	BOOL hasOurCheckmark = (cell.accessoryView.tag == kCheckmarkViewTag);
 
-	if (theme.dark && cell.accessoryType == UITableViewCellAccessoryCheckmark) {
+	if ((theme.dark || theme.expressive) && cell.accessoryType == UITableViewCellAccessoryCheckmark) {
 		if (!hasOurCheckmark) {
 			UIImageView *check = [[UIImageView alloc] initWithImage:MACheckmarkImage(theme.accentColor)];
 			check.tag = kCheckmarkViewTag;
@@ -229,7 +320,7 @@ static UIImage *MACheckmarkImage(UIColor *color) {
 	return label;
 }
 
-- (UIFont *)ma_headerFont { return [UIFont boldSystemFontOfSize:17]; }
+- (UIFont *)ma_headerFont { return [UIFont boldSystemFontOfSize:[MATheme sharedTheme].expressive ? 14 : 17]; }
 - (UIFont *)ma_footerFont { return [UIFont systemFontOfSize:15]; }
 
 - (CGFloat)ma_textHeight:(NSString *)text font:(UIFont *)font tableView:(UITableView *)tableView {

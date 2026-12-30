@@ -36,6 +36,10 @@ static const CGFloat kDotGap = 18;
 
 @implementation MAPINViewController
 
+- (UIStatusBarStyle)preferredStatusBarStyle {
+	return [MATheme statusBarStyleForDarkBackground:[MATheme sharedTheme].dark];
+}
+
 - (instancetype)initWithMode:(MAPINMode)mode {
 	self = [super init];
 	if (self) {
@@ -184,7 +188,9 @@ static const CGFloat kDotGap = 18;
 	CGFloat gridWidth = 3 * kKeySize + 2 * kKeyGap;
 	CGFloat gridHeight = 4 * kKeySize + 3 * kKeyGap;
 	CGFloat left = floorf((bounds.size.width - gridWidth) / 2.0f);
-	CGFloat gridTop = bounds.size.height - gridHeight - 20;
+	CGFloat panelHeight = MIN(556, bounds.size.height);
+	CGFloat panelTop = floor((bounds.size.height - panelHeight) / 2);
+	CGFloat gridTop = panelTop + panelHeight - gridHeight - 20;
 	CGFloat step = kKeySize + kKeyGap;
 
 	for (NSInteger digit = 1; digit <= 9; digit++) {
@@ -196,9 +202,9 @@ static const CGFloat kDotGap = 18;
 	self.deleteButton.frame = CGRectMake(left + 2 * step, gridTop + 3 * step, kKeySize, kKeySize);
 
 	// Над клавиатурой: заголовок, точки, сообщение. Верхние 20 pt — под строку состояния.
-	CGFloat regionTop = 20;
+	CGFloat regionTop = panelTop + 20;
 	CGFloat regionHeight = MAX(0, gridTop - regionTop);
-	CGFloat labelWidth = bounds.size.width - 40;
+	CGFloat labelWidth = MIN(480, bounds.size.width - 40);
 
 	self.titleLabel.frame = CGRectMake(20, 0, labelWidth, 26);
 	self.titleLabel.center = CGPointMake(bounds.size.width / 2.0f, regionTop + regionHeight * 0.28f);

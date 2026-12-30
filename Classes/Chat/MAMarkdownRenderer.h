@@ -1,27 +1,13 @@
 #import <UIKit/UIKit.h>
 
-// Лёгкий Markdown → NSAttributedString рендерер для пузырей чата, без
-// сторонних библиотек (Theos/iOS 6.1 SDK — ни CocoaPods, ни UIFontDescriptor
-// (появился только в iOS 7) тут недоступны).
-//
-// Поддерживается: заголовки (# … ######), **жирный**/__жирный__,
-// *курсив*/_курсив_, ***жирный курсив***, `инлайн-код`, блоки кода в
-// ```тройных кавычках```, ~~зачёркнутый~~, > цитаты, маркированные (-, *, +)
-// и нумерованные (1., 2., …) списки, [ссылки](URL) (см. ниже про клики)
-// и горизонтальные разделители (---, ***, ___).
-//
-// Не поддерживается: таблицы, картинки внутри текста, вложенные списки,
-// сырой HTML — в ответах чат-моделей это почти не встречается, а полноценная
-// поддержка сильно усложнила бы парсер ради редких случаев.
-//
-// Ссылки не кликабельны: пузырь сообщения — обычный UILabel (не UITextView),
-// чтобы не тащить скролл/тач-хендлинг текстового вью в уже готовую систему
-// измерения высоты ячейки (MAChatMessageCell). Текст ссылки просто подсвечен
-// синим и подчёркнут — как визуальная подсказка, что это ссылка.
+// Parsed once per immutable message. The view and the table use the same layout.
 @interface MAMarkdownRenderer : NSObject
+- (instancetype)initWithMarkdown:(NSString *)source baseFont:(UIFont *)font
+                      textColor:(UIColor *)color fromUser:(BOOL)user;
+- (CGSize)sizeForWidth:(CGFloat)width;
+- (BOOL)matchesWidth:(CGFloat)width;
+@end
 
-+ (NSAttributedString *)attributedStringFromMarkdown:(NSString *)markdown
-                                             baseFont:(UIFont *)baseFont
-                                            textColor:(UIColor *)textColor;
-
+@interface MAMarkdownView : UIView
+- (void)displayDocument:(MAMarkdownRenderer *)document maxWidth:(CGFloat)width;
 @end

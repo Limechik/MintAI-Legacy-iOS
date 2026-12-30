@@ -15,23 +15,26 @@ typedef NS_ENUM(NSInteger, MAVoiceSTTMode) {
 //
 // В iOS 6.1 нет публичных API ни для синтеза (AVSpeechSynthesizer — iOS 7+),
 // ни для распознавания речи (Speech.framework — iOS 10+), поэтому:
-//  • Озвучка — целиком на устройстве: собственный формантный синтезатор VoxSynth
-//    (Classes/Voice/Vox) + AVAudioPlayer. Без сервера, ключей и интернета.
-//    Говорит только по-русски (цифры — словами, латиница — транслитом).
+//  • Озвучка чата и звонков настраивается отдельно. VoxSynth синтезирует
+//    русскую речь на устройстве, Fish Audio и ElevenLabs возвращают MP3 по HTTPS.
 //  • Распознавание — на выбор (sttMode):
 //      - сервер: запись AAC (.m4a) через AVAudioRecorder и отправка на
 //        {base}/audio/transcriptions (Whisper);
 //      - на устройстве: запись в WAV (PCM 16 кГц, 16 бит, моно) и локальный движок
-//        MAOnDeviceRecognizer. Движок пока каркас: см. Classes/Voice/Stt.
+//        MAOnDeviceRecognizer с моделью Whisper Tiny Q5_1.
 @interface MAVoiceService : NSObject
 
 + (instancetype)sharedService;
 
 @property (nonatomic, strong, readonly) MAVoiceProvider *sttProvider;
 
-// Куда отправлять запись: на сервер (по умолчанию) или в локальный движок.
+// По умолчанию распознавание выполняется на устройстве.
 // Читается в момент старта записи — смена режима посреди записи её не ломает.
 @property (nonatomic, assign) MAVoiceSTTMode sttMode;
+// Язык диктовки: ru или en.
+@property (nonatomic, copy) NSString *dictationLanguage;
+@property (nonatomic, readonly) NSTimeInterval recordingDuration;
+@property (nonatomic, readonly) float recordingLevel;
 
 // Озвучивать ВСЕ ответы ИИ (по умолчанию включено). Если выключено — озвучиваются только ответы на
 // сообщения, надиктованные голосом.
@@ -51,9 +54,12 @@ typedef NS_ENUM(NSInteger, MAVoiceSTTMode) {
 
 - (void)persistSettingsForProvider:(MAVoiceProvider *)provider;
 
-// Озвучка встроенным голосом. Ошибки не блокируют чат: сообщение уходит в
+// Озвучка выбранным голосом. Ошибки не блокируют чат: сообщение уходит в
 // errorHandler (чат покажет его alert'ом).
 - (void)speakText:(NSString *)text;
+- (void)speakCallText:(NSString *)text;
+@property (nonatomic, readonly) float playbackLevel;
+@property (nonatomic, readonly) BOOL playingAudio;
 - (void)stopSpeaking;
 
 // Запись голоса. completion(error) — вызывается на main; error == nil,
@@ -61,5 +67,6 @@ typedef NS_ENUM(NSInteger, MAVoiceSTTMode) {
 - (void)startRecordingWithCompletion:(void (^)(NSError *error))completion;
 - (void)finishRecordingAndTranscribe:(MAVoiceTranscribeCompletion)completion;
 - (void)cancelRecording;
+- (void)cancelTranscription;
 
 @end

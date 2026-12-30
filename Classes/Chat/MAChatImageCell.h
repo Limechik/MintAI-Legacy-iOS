@@ -7,7 +7,7 @@
 // Долгое нажатие на готовую картинку — сохранить в галерею устройства.
 @interface MAChatImageCell : UITableViewCell
 
-- (void)configureWithItem:(MAChatItem *)item;
+- (void)configureWithItem:(MAChatItem *)item tableViewWidth:(CGFloat)cellWidth;
 
 + (CGFloat)heightForItem:(MAChatItem *)item tableViewWidth:(CGFloat)width;
 

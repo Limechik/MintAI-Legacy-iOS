@@ -7,15 +7,19 @@
 #import "../Providers/MAKeychain.h"
 #import "MALocalization.h"
 #import "MATheme.h"
+#import "MAMaterialMotion.h"
+
+#import "MAMaterialNavigation.h"
+
+@interface MAAppDelegate () <UITabBarControllerDelegate>
+@property (nonatomic) BOOL changingTab;
+@end
 
 @implementation MAAppDelegate
 
 - (BOOL)application:(UIApplication *)application didFinishLaunchingWithOptions:(NSDictionary *)launchOptions {
 
-	// Тема (светлая: мятный navigation bar, тёмная: тёмно-серый) красит все
-	// navigation bar'ы приложения разом. В iOS 6 у UINavigationBar ещё нет
-	// barTintColor (он появился в iOS 7), поэтому используется tintColor — даёт
-	// классический "цветной металлик". Подробности — MATheme.
+	// MATheme выбирает оформление панелей по доступным на устройстве API UIKit.
 	MATheme *theme = [MATheme sharedTheme];
 	[theme applyAppearanceProxies];
 
@@ -71,26 +75,27 @@
 
 	// Вкладка 1: Чат
 	MAChatViewController *chatVC = [[MAChatViewController alloc] init];
-	UINavigationController *chatNav = [[UINavigationController alloc] initWithRootViewController:chatVC];
+	UINavigationController *chatNav = [[MANavigationController alloc] initWithRootViewController:chatVC];
 	chatNav.tabBarItem = [[UITabBarItem alloc] initWithTitle:@"Chat"
 	                                                    image:[UIImage imageNamed:@"tab-chat"]
 	                                                      tag:0];
 
 	// Вкладка 2: История чатов
-	MAChatHistoryViewController *historyVC = [[MAChatHistoryViewController alloc] init];
-	UINavigationController *historyNav = [[UINavigationController alloc] initWithRootViewController:historyVC];
+	UIViewController *historyVC = [MAChatHistoryViewController historyTab];
+	UINavigationController *historyNav = [[MANavigationController alloc] initWithRootViewController:historyVC];
 	historyNav.tabBarItem = [[UITabBarItem alloc] initWithTitle:MALocalizedString(@"История")
 	                                                       image:[UIImage imageNamed:@"tab-history"]
 	                                                         tag:1];
 
 	// Вкладка 3: Настройки (провайдеры, ключи, кастомный URL)
 	MASettingsViewController *settingsVC = [[MASettingsViewController alloc] init];
-	UINavigationController *settingsNav = [[UINavigationController alloc] initWithRootViewController:settingsVC];
+	UINavigationController *settingsNav = [[MANavigationController alloc] initWithRootViewController:settingsVC];
 	settingsNav.tabBarItem = [[UITabBarItem alloc] initWithTitle:@"Settings"
 	                                                        image:[UIImage imageNamed:@"tab-settings"]
 	                                                          tag:2];
 
-	self.tabBarController = [[UITabBarController alloc] init];
+	self.tabBarController = [[MATabBarController alloc] init];
+	self.tabBarController.delegate = self;
 	self.tabBarController.viewControllers = @[chatNav, historyNav, settingsNav];
 	// Цвет таб-бара и мятная подсветка активной вкладки (иконки рисуются по
 	// альфа-маске: неактивная — серая, активная красится accent-цветом).
@@ -119,8 +124,23 @@
 	[[MAAppLock sharedLock] applicationDidBecomeActive];
 }
 
+- (BOOL)tabBarController:(UITabBarController *)tabs shouldSelectViewController:(UIViewController *)controller {
+	self.changingTab = controller != tabs.selectedViewController;
+	return YES;
+}
+
+- (void)tabBarController:(UITabBarController *)tabs didSelectViewController:(UIViewController *)controller {
+	if (self.changingTab && [MAMaterialMotion enabled]) {
+		UIViewController *page = [controller isKindOfClass:[UINavigationController class]]
+			? ((UINavigationController *)controller).topViewController : controller;
+		[MAMaterialMotion reveal:page.view offset:12];
+	}
+	self.changingTab = NO;
+}
+
 - (void)themeDidChange:(NSNotification *)notification {
 	MATheme *theme = [MATheme sharedTheme];
+	[MAMaterialMotion fade:self.window.rootViewController.view];
 	self.window.backgroundColor = theme.backgroundColor;
 	if (self.tabBarController) [theme applyToTabBarController:self.tabBarController];
 }

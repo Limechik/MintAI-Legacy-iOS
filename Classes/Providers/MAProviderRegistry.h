@@ -10,8 +10,7 @@
 
 + (instancetype)sharedRegistry;
 
-// Все провайдеры чата в порядке показа в UI:
-// DeepSeek, OpenAI, Claude, OpenRouter, Mistral, Gemini, OpenCode Zen, Local LLM, Custom.
+// Встроенные провайдеры, затем каталог в алфавитном порядке.
 @property (nonatomic, strong, readonly) NSArray *providers;
 
 // Провайдер, выбранный сейчас для отправки сообщений в чате.

@@ -1,4 +1,6 @@
 #import "MASettingsViewController.h"
+#import "MAChatStream.h"
+#import "MAWindowLayout.h"
 #import "MAProvidersSettingsViewController.h"
 #import "MAInstructionsSettingsViewController.h"
 #import "MAVoiceSettingsViewController.h"
@@ -7,7 +9,6 @@
 #import "MAPrivacySettings.h"
 #import "MAAppLock.h"
 #import "MAPINViewController.h"
-#import "MAVault.h"
 #import "MALocalization.h"
 #import "MATheme.h"
 
@@ -32,7 +33,6 @@ static NSString *const kAboutCellIdentifier = @"AboutCell";
 static NSString *const kPrivacyCellIdentifier = @"PrivacyCell";
 static NSString *const kPINSwitchCellIdentifier = @"PINSwitchCell";
 static NSString *const kPINRowCellIdentifier = @"PINRowCell";
-static NSString *const kEncryptionCellIdentifier = @"EncryptionCell";
 
 // Строки секции «Приватность». Две последние есть только при включённом PIN-коде.
 typedef NS_ENUM(NSInteger, MAPrivacyRow) {
@@ -40,7 +40,6 @@ typedef NS_ENUM(NSInteger, MAPrivacyRow) {
 	MAPrivacyRowPINLock = 1,
 	MAPrivacyRowChangePIN = 2,
 	MAPrivacyRowAutoLock = 3,
-	MAPrivacyRowEncryption = 4, // «Шифрование данных»: только показывает состояние
 };
 
 static const NSInteger kAutoLockSheetTag = 500;
@@ -128,7 +127,7 @@ static UIColor *MASettingsColor(CGFloat red, CGFloat green, CGFloat blue) {
 
 - (void)viewDidLoad {
 	[super viewDidLoad];
-	self.title = @"Settings";
+	self.title = [MATheme sharedTheme].expressive ? MALocalizedString(@"Настройки") : @"Settings";
 
 	// Сменили язык — перерисовываем все подписи на экране.
 	[[NSNotificationCenter defaultCenter] addObserver:self
@@ -142,11 +141,13 @@ static UIColor *MASettingsColor(CGFloat red, CGFloat green, CGFloat blue) {
 }
 
 - (void)languageDidChange:(NSNotification *)notification {
+	self.title = [MATheme sharedTheme].expressive ? MALocalizedString(@"Настройки") : @"Settings";
 	[self.tableView reloadData];
 }
 
 - (void)viewWillAppear:(BOOL)animated {
 	[super viewWillAppear:animated];
+	self.title = [MATheme sharedTheme].expressive ? MALocalizedString(@"Настройки") : @"Settings";
 	// Сводки (активный провайдер, обои, инструкция…) могли поменяться на экране категории.
 	[self.tableView reloadData];
 }
@@ -235,7 +236,7 @@ static UIColor *MASettingsColor(CGFloat red, CGFloat green, CGFloat blue) {
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
 	if (section == MASettingsRootSectionAbout) return MAAboutLinkCount;
 	if (section == MASettingsRootSectionPrivacy) return (NSInteger)[self privacyRows].count;
-	return (section == MASettingsRootSectionAI) ? MA_COUNT_OF(kAICategories) : MA_COUNT_OF(kAppCategories);
+	return (section == MASettingsRootSectionAI) ? MA_COUNT_OF(kAICategories) + 1 : MA_COUNT_OF(kAppCategories);
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
@@ -244,15 +245,22 @@ static UIColor *MASettingsColor(CGFloat red, CGFloat green, CGFloat blue) {
 	return (section == MASettingsRootSectionAI) ? MALocalizedString(@"ИИ") : MALocalizedString(@"Приложение");
 }
 
-- (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
-	if (section != MASettingsRootSectionPrivacy) return nil;
-	return [NSString stringWithFormat:@"%@\n\n%@\n\n%@",
-	        MALocalizedString(@"В режиме инкогнито новые беседы не сохраняются в историю. Уже сохранённые беседы остаются на месте. Запросы по-прежнему отправляются выбранному провайдеру."),
-	        MALocalizedString(@"PIN-код закрывает вход в приложение и защищает ключ шифрования. Короткий PIN можно подобрать, а если вы его забудете, восстановить данные не получится: придётся переустановить приложение."),
-	        MALocalizedString(@"История чатов и API-ключи шифруются алгоритмом AES-256.")];
-}
-
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+	if (indexPath.section == MASettingsRootSectionAI && indexPath.row == MA_COUNT_OF(kAICategories)) {
+		NSString *identifier = MAThemedReuseID(@"StreamingCell");
+		UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:identifier];
+		if (!cell) {
+			cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:identifier];
+			cell.selectionStyle = UITableViewCellSelectionStyleNone;
+			UIControl<MAToggle> *toggle = MANewToggle();
+			[toggle addTarget:self action:@selector(streamChanged:) forControlEvents:UIControlEventValueChanged];
+			cell.accessoryView = toggle;
+		}
+		cell.imageView.image = MASettingsIconImage(@"⚡", MASettingsColor(49, 155, 148));
+		cell.textLabel.text = MALocalizedString(@"Потоковый ответ");
+		((UIControl<MAToggle> *)cell.accessoryView).on = [MAChatStream enabled];
+		return cell;
+	}
 	if (indexPath.section == MASettingsRootSectionPrivacy && [self privacyRowAtIndexPath:indexPath] != MAPrivacyRowIncognito) {
 		return [self pinCellForTableView:tableView row:[self privacyRowAtIndexPath:indexPath]];
 	}
@@ -263,13 +271,13 @@ static UIColor *MASettingsColor(CGFloat red, CGFloat green, CGFloat blue) {
 			privacyCell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault
 			                                     reuseIdentifier:MAThemedReuseID(kPrivacyCellIdentifier)];
 			privacyCell.selectionStyle = UITableViewCellSelectionStyleNone;
-			UISwitch *toggle = [[UISwitch alloc] init];
+			UIControl<MAToggle> *toggle = MANewToggle();
 			[toggle addTarget:self action:@selector(incognitoSwitchChanged:) forControlEvents:UIControlEventValueChanged];
 			privacyCell.accessoryView = toggle;
 		}
 		privacyCell.imageView.image = MASettingsIconImage(@"🕶", MASettingsColor(70, 78, 92));
 		privacyCell.textLabel.text = MALocalizedString(@"Режим инкогнито");
-		((UISwitch *)privacyCell.accessoryView).on = [MAPrivacySettings sharedSettings].incognito;
+		((UIControl<MAToggle> *)privacyCell.accessoryView).on = [MAPrivacySettings sharedSettings].incognito;
 		return privacyCell;
 	}
 
@@ -301,7 +309,11 @@ static UIColor *MASettingsColor(CGFloat red, CGFloat green, CGFloat blue) {
 	return cell;
 }
 
-- (void)incognitoSwitchChanged:(UISwitch *)sender {
+- (void)streamChanged:(UIControl<MAToggle> *)sender {
+	[MAChatStream setEnabled:sender.on];
+}
+
+- (void)incognitoSwitchChanged:(UIControl<MAToggle> *)sender {
 	[MAPrivacySettings sharedSettings].incognito = sender.on;
 }
 
@@ -315,7 +327,6 @@ static UIColor *MASettingsColor(CGFloat red, CGFloat green, CGFloat blue) {
 		[rows addObject:@(MAPrivacyRowChangePIN)];
 		[rows addObject:@(MAPrivacyRowAutoLock)];
 	}
-	[rows addObject:@(MAPrivacyRowEncryption)];
 	return rows;
 }
 
@@ -334,25 +345,13 @@ static UIColor *MASettingsColor(CGFloat red, CGFloat green, CGFloat blue) {
 			cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault
 			                              reuseIdentifier:MAThemedReuseID(kPINSwitchCellIdentifier)];
 			cell.selectionStyle = UITableViewCellSelectionStyleNone;
-			UISwitch *toggle = [[UISwitch alloc] init];
+			UIControl<MAToggle> *toggle = MANewToggle();
 			[toggle addTarget:self action:@selector(pinLockSwitchChanged:) forControlEvents:UIControlEventValueChanged];
 			cell.accessoryView = toggle;
 		}
 		cell.imageView.image = MASettingsIconImage(@"🔒", MASettingsColor(214, 78, 67));
 		cell.textLabel.text = MALocalizedString(@"Блокировка PIN-кодом");
-		((UISwitch *)cell.accessoryView).on = lock.enabled;
-		return cell;
-	}
-
-	if (row == MAPrivacyRowEncryption) {
-		UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:MAThemedReuseID(kEncryptionCellIdentifier)];
-		if (!cell) {
-			cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1
-			                              reuseIdentifier:MAThemedReuseID(kEncryptionCellIdentifier)];
-			cell.selectionStyle = UITableViewCellSelectionStyleNone;
-		}
-		cell.textLabel.text = MALocalizedString(@"Шифрование данных");
-		cell.detailTextLabel.text = [MAVault sharedVault].unavailable ? MALocalizedString(@"Недоступно") : @"AES-256";
+		((UIControl<MAToggle> *)cell.accessoryView).on = lock.enabled;
 		return cell;
 	}
 
@@ -393,7 +392,7 @@ static UIColor *MASettingsColor(CGFloat red, CGFloat green, CGFloat blue) {
 	[self presentViewController:controller animated:YES completion:nil];
 }
 
-- (void)pinLockSwitchChanged:(UISwitch *)sender {
+- (void)pinLockSwitchChanged:(UIControl<MAToggle> *)sender {
 	MAAppLock *lock = [MAAppLock sharedLock];
 	if (sender.on) {
 		[self presentPINControllerWithMode:MAPINModeCreate onSuccess:^(NSString *pin) {
@@ -419,7 +418,7 @@ static UIColor *MASettingsColor(CGFloat red, CGFloat green, CGFloat blue) {
 		[sheet addButtonWithTitle:[MAAppLock autoLockTitleAtIndex:i]];
 	}
 	sheet.cancelButtonIndex = [sheet addButtonWithTitle:MALocalizedString(@"Отмена")];
-	[sheet showInView:self.view];
+	MAShowSheet(sheet, self.view, self.sheetAnchor);
 }
 
 #pragma mark - UIActionSheetDelegate
@@ -437,6 +436,7 @@ static UIColor *MASettingsColor(CGFloat red, CGFloat green, CGFloat blue) {
 
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
 	[tableView deselectRowAtIndexPath:indexPath animated:YES];
+	if (indexPath.section == MASettingsRootSectionAI && indexPath.row == MA_COUNT_OF(kAICategories)) return;
 	if (indexPath.section == MASettingsRootSectionPrivacy) {
 		NSInteger privacyRow = [self privacyRowAtIndexPath:indexPath];
 		if (privacyRow == MAPrivacyRowChangePIN) {

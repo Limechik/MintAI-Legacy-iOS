@@ -1,9 +1,9 @@
 #import <UIKit/UIKit.h>
-#import "MAThemedTableViewController.h"
+#import "MASearchableListController.h"
 
-// Список моделей, полученных с сервера (MALocalProvider -fetchModelsWithCompletion:).
+// Список моделей локального сервера или каталога.
 // Тап по строке — выбор модели и возврат на экран провайдера.
-@interface MAModelPickerViewController : MAThemedTableViewController
+@interface MAModelPickerViewController : MASearchableListController
 
 - (instancetype)initWithModels:(NSArray *)models
                  selectedModel:(NSString *)selectedModel

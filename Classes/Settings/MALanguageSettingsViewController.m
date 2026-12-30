@@ -52,10 +52,6 @@ typedef NS_ENUM(NSInteger, MALanguageRow) {
 	return MALanguageRowCount;
 }
 
-- (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
-	return MALocalizedString(@"Язык интерфейса приложения. На язык ответов ИИ это не влияет — его можно задать в «Инструкции».");
-}
-
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
 	UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:MAThemedReuseID(kLanguageCellIdentifier)];
 	if (!cell) {

@@ -17,9 +17,9 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.1.1</string>
+	<string>1.2</string>
 	<key>CFBundleVersion</key>
-	<string>1</string>
+	<string>18</string>
 	<key>CFBundleSignature</key>
 	<string>????</string>
 	<key>CFBundleIconFiles</key>
@@ -39,6 +39,14 @@
 	<true/>
 	<key>MinimumOSVersion</key>
 	<string>6.0</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>MintAI использует микрофон для голосового ввода и разговоров с ИИ.</string>
+	<key>NSCameraUsageDescription</key>
+	<string>Камера нужна, чтобы сделать фото для чата или обоев.</string>
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>Выберите фото для сообщения или обоев чата.</string>
+	<key>NSPhotoLibraryAddUsageDescription</key>
+	<string>MintAI сохраняет выбранную картинку из чата в «Фото».</string>
 	<key>UIDeviceFamily</key>
 	<array>
 		<integer>1</integer>
@@ -56,6 +64,8 @@
 		<string>UIInterfaceOrientationLandscapeLeft</string>
 		<string>UIInterfaceOrientationLandscapeRight</string>
 	</array>
+	<key>UIViewControllerBasedStatusBarAppearance</key>
+	<true/>
 	<key>UIStatusBarStyle</key>
 	<string>UIStatusBarStyleDefault</string>
 	<key>UIRequiresPersistentWiFi</key>

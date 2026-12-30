@@ -15,6 +15,8 @@
 @property (nonatomic, copy) NSString *apiKey;
 @property (nonatomic, copy) NSString *baseURLString;
 @property (nonatomic, copy) NSString *model;
+// Для профилей из локального каталога models.dev.
+@property (nonatomic, copy) NSArray *catalogModels;
 
 // Доп. заголовки сверх Authorization — например, OpenRouter просит
 // HTTP-Referer / X-Title.

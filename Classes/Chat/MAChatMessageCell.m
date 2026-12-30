@@ -1,12 +1,14 @@
 #import "MAChatMessageCell.h"
+#import "MAAdaptiveLayout.h"
 #import "MAMessage.h"
 #import "MAMarkdownRenderer.h"
 #import "MAPhotoBubbleView.h"
+#import "MATheme.h"
+#import "MAMaterialArtwork.h"
 #import <QuartzCore/QuartzCore.h>
 
 static const CGFloat kBubbleMaxWidthRatio = 0.75;
 static const CGFloat kBubbleMarginOuter = 8;
-static const CGFloat kPhotoMaxSize = 200;   // фото вписывается в квадрат kPhotoMaxSize×kPhotoMaxSize
 static const CGFloat kBubbleGap = 4;        // зазор между пузырём с фото и пузырём с текстом
 
 // Вертикальный паддинг внутри пузыря одинаков для обеих текстур — верх/низ
@@ -33,7 +35,7 @@ static const CGFloat kIconSpacing = 4;
 
 @interface MAChatMessageCell ()
 @property (nonatomic, strong) UIImageView *bubbleView;
-@property (nonatomic, strong) UILabel *messageLabel;
+@property (nonatomic, strong) MAMarkdownView *markdownView;
 @property (nonatomic, strong) MAPhotoBubbleView *photoBubble;
 @property (nonatomic, strong) UILabel *timeLabel;
 @property (nonatomic, strong) UIButton *messageCopyButton;
@@ -83,10 +85,9 @@ static const CGFloat kIconSpacing = 4;
 		_photoBubble = [[MAPhotoBubbleView alloc] init];
 		_photoBubble.hidden = YES;
 
-		_messageLabel = [[UILabel alloc] init];
-		_messageLabel.numberOfLines = 0;
-		_messageLabel.font = [[self class] messageFont];
-		_messageLabel.backgroundColor = [UIColor clearColor];
+		_bubbleView.userInteractionEnabled = YES;
+		_markdownView = [[MAMarkdownView alloc] initWithFrame:CGRectZero];
+		_markdownView.backgroundColor = [UIColor clearColor];
 
 		_timeLabel = [[UILabel alloc] init];
 		_timeLabel.font = [UIFont systemFontOfSize:11];
@@ -101,7 +102,7 @@ static const CGFloat kIconSpacing = 4;
 		[_messageEditButton setImage:[UIImage imageNamed:@"iconEdit"] forState:UIControlStateNormal];
 		[_messageEditButton addTarget:self action:@selector(editButtonTapped) forControlEvents:UIControlEventTouchUpInside];
 
-		[_bubbleView addSubview:_messageLabel];
+		[_bubbleView addSubview:_markdownView];
 		[self.contentView addSubview:_photoBubble];
 		[self.contentView addSubview:_bubbleView];
 		[self.contentView addSubview:_timeLabel];
@@ -115,7 +116,8 @@ static const CGFloat kIconSpacing = 4;
 	// Явно "Helvetica" (а не systemFontOfSize) — жирный/курсив в разметке
 	// (см. MAMarkdownRenderer) собираются из конкретных начертаний этого же
 	// семейства ("Helvetica-Bold" и т.п.), и метрики должны совпадать.
-	return [UIFont fontWithName:@"Helvetica" size:15] ?: [UIFont systemFontOfSize:15];
+	CGFloat size = [MATheme sharedTheme].expressive ? 16 : 15;
+	return [UIFont fontWithName:@"Helvetica" size:size] ?: [UIFont systemFontOfSize:size];
 }
 
 // "18:00" — время отправки/получения сообщения. NSDateFormatter в SDK 6.1
@@ -132,73 +134,49 @@ static const CGFloat kIconSpacing = 4;
 	return [formatter stringFromDate:message.date];
 }
 
-// Рендер сообщения в NSAttributedString — с Markdown-разметкой для ответов
-// ассистента (ссылки, списки, код и т.д., см. MAMarkdownRenderer) и как
-// обычный текст для сообщений пользователя (то, что печатает сам человек,
-// разметкой не интерпретируем — иначе случайная "звёздочка" в тексте
-// неожиданно превратилась бы в курсив).
-//
-// Кешируем по указателю MAMessage: один и тот же экземпляр сообщения за
-// время жизни ячейки просят отрендерить дважды — сначала для измерения
-// высоты строки (+heightForMessage:tableViewWidth:), потом для самой ячейки
-// (-configureWithMessage:) — а сообщения в MAChatViewController.items
-// неизменяемы после создания, так что кеш по указателю безопасен.
-+ (NSAttributedString *)attributedContentForMessage:(MAMessage *)message {
-	if (message.content.length == 0) return nil;
-
-	static NSMapTable *cache = nil;
-	static dispatch_once_t onceToken;
-	dispatch_once(&onceToken, ^{
+// MAMessage неизменяем. Для замера и показа используем один разбор и одни строки.
++ (MAMarkdownRenderer *)documentForMessage:(MAMessage *)message width:(CGFloat)width {
+	if (!message.content.length) return nil;
+	static NSMapTable *cache;
+	static NSUInteger cachedStyle;
+	MATheme *theme = [MATheme sharedTheme];
+	NSUInteger style = theme.expressive ? (theme.dark ? 2 : 1) : 0;
+	if (!cache || style != cachedStyle) {
 		cache = [NSMapTable weakToStrongObjectsMapTable];
-	});
-
-	NSAttributedString *cached = [cache objectForKey:message];
-	if (cached) return cached;
-
-	BOOL isUser = (message.role == MAMessageRoleUser);
-	UIColor *color = isUser ? [UIColor whiteColor] : [UIColor blackColor]; // пузырь светлый в обеих темах
-	UIFont *font = [self messageFont];
-
-	NSAttributedString *result;
-	if (isUser) {
-		result = [[NSAttributedString alloc] initWithString:message.content
-		                                          attributes:@{NSFontAttributeName: font,
-		                                                       NSForegroundColorAttributeName: color}];
-	} else {
-		result = [MAMarkdownRenderer attributedStringFromMarkdown:message.content baseFont:font textColor:color];
+		cachedStyle = style;
 	}
-
-	[cache setObject:result forKey:message];
-	return result;
+	MAMarkdownRenderer *document = [cache objectForKey:message];
+	// Видимая панель на iPad может всё ещё отрисовывать предыдущую ширину.
+	if (!document || ![document matchesWidth:width]) {
+		BOOL user = message.role == MAMessageRoleUser;
+		UIColor *color = theme.expressive ? (user ? theme.onPrimaryContainerColor : theme.primaryTextColor)
+			: (user ? [UIColor whiteColor] : [UIColor blackColor]);
+		document = [[MAMarkdownRenderer alloc] initWithMarkdown:message.content
+			baseFont:[self messageFont] textColor:color fromUser:user];
+		[document sizeForWidth:width];
+		[cache setObject:document forKey:message];
+	}
+	return document;
 }
 
 + (CGSize)textSizeForMessage:(MAMessage *)message maxWidth:(CGFloat)maxWidth {
-	NSAttributedString *attributed = [self attributedContentForMessage:message];
-	if (attributed.length == 0) return CGSizeZero;
-	// boundingRectWithSize: (а не устаревший sizeWithFont:) — единственный
-	// способ измерить NSAttributedString с разными шрифтами/начертаниями
-	// внутри одной строки; доступен в UIKit начиная с iOS 6.0.
-	CGRect rect = [attributed boundingRectWithSize:CGSizeMake(maxWidth, CGFLOAT_MAX)
-	                                        options:NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingUsesFontLeading
-	                                        context:nil];
-	return CGSizeMake(ceilf(rect.size.width), ceilf(rect.size.height));
+	MAMarkdownRenderer *document = [self documentForMessage:message width:maxWidth];
+	return document ? [document sizeForWidth:maxWidth] : CGSizeZero;
 }
 
-// Вписываем фото в квадрат kPhotoMaxSize×kPhotoMaxSize с сохранением
-// пропорций, без апскейла маленьких картинок.
-+ (CGSize)photoSizeForMessage:(MAMessage *)message {
++ (CGSize)photoSizeForMessage:(MAMessage *)message width:(CGFloat)width {
 	UIImage *image = message.image;
 	if (!image || image.size.width <= 0 || image.size.height <= 0) return CGSizeZero;
 
-	CGFloat scale = MIN(kPhotoMaxSize / image.size.width, kPhotoMaxSize / image.size.height);
+	CGFloat scale = MAImageSide(width) / MAX(image.size.width, image.size.height);
 	scale = MIN(scale, (CGFloat)1.0);
 	return CGSizeMake(floorf(image.size.width * scale), floorf(image.size.height * scale));
 }
 
 + (CGFloat)heightForMessage:(MAMessage *)message tableViewWidth:(CGFloat)width {
-	CGFloat maxBubbleWidth = floorf(width * kBubbleMaxWidthRatio) - (kBubblePaddingNearTail + kBubblePaddingFarFromTail);
+	CGFloat maxBubbleWidth = MAX(1, floorf(width * kBubbleMaxWidthRatio) - (kBubblePaddingNearTail + kBubblePaddingFarFromTail));
 	CGSize textSize = [self textSizeForMessage:message maxWidth:maxBubbleWidth];
-	CGSize photoSize = [self photoSizeForMessage:message];
+	CGSize photoSize = [self photoSizeForMessage:message width:width];
 
 	// Фото и текст — отдельные пузыри друг под другом, как в Сообщениях iOS 6.
 	CGFloat bubblesHeight = photoSize.height;
@@ -209,15 +187,17 @@ static const CGFloat kIconSpacing = 4;
 	return bubblesHeight + kTimeLabelTopSpacing + kTimeLabelHeight + (2 * kBubbleMarginOuter);
 }
 
-- (void)configureWithMessage:(MAMessage *)message editHandler:(void (^)(void))editHandler {
-	NSAttributedString *attributedContent = [[self class] attributedContentForMessage:message];
-	BOOL hasText = (attributedContent.length > 0);
+- (void)configureWithMessage:(MAMessage *)message editHandler:(void (^)(void))editHandler tableViewWidth:(CGFloat)cellWidth {
+	BOOL hasText = message.content.length > 0;
 	BOOL hasPhoto = (message.image != nil);
 	BOOL isUser = (message.role == MAMessageRoleUser);
 
-	self.messageLabel.attributedText = attributedContent;
-	self.messageLabel.hidden = !hasText;
-	self.bubbleView.image = isUser ? [[self class] mineBubbleImage] : [[self class] someoneBubbleImage];
+	self.markdownView.hidden = !hasText;
+	MATheme *theme = [MATheme sharedTheme];
+	self.bubbleView.image = theme.expressive ? [MAMaterialArtwork bubbleForUser:isUser]
+		: (isUser ? [[self class] mineBubbleImage] : [[self class] someoneBubbleImage]);
+	self.timeLabel.textColor = theme.expressive ? theme.secondaryTextColor : [UIColor colorWithWhite:0.6 alpha:1];
+	[self.photoBubble setNeedsLayout];
 
 	// Текстовый пузырь нужен, если есть текст; пустое сообщение без фото, как и раньше,
 	// остаётся пустым пузырём минимального размера.
@@ -232,15 +212,12 @@ static const CGFloat kIconSpacing = 4;
 	// пузыря хвостик слева — отступ зеркалится.
 	CGFloat leftPadding = isUser ? kBubblePaddingFarFromTail : kBubblePaddingNearTail;
 	CGFloat rightPadding = isUser ? kBubblePaddingNearTail : kBubblePaddingFarFromTail;
+	if (theme.expressive) leftPadding = rightPadding = (leftPadding + rightPadding) / 2;
 
-	CGFloat cellWidth = CGRectGetWidth(self.contentView.bounds);
-	if (cellWidth <= 0) {
-		cellWidth = [UIScreen mainScreen].bounds.size.width;
-	}
-
-	CGFloat maxBubbleWidth = floorf(cellWidth * kBubbleMaxWidthRatio) - (leftPadding + rightPadding);
-	CGSize textSize = [[self class] textSizeForMessage:message maxWidth:maxBubbleWidth];
-	CGSize photoSize = [[self class] photoSizeForMessage:message];
+	CGFloat maxBubbleWidth = MAX(1, floorf(cellWidth * kBubbleMaxWidthRatio) - (leftPadding + rightPadding));
+	MAMarkdownRenderer *document = [[self class] documentForMessage:message width:maxBubbleWidth];
+	CGSize textSize = document ? [document sizeForWidth:maxBubbleWidth] : CGSizeZero;
+	CGSize photoSize = [[self class] photoSizeForMessage:message width:cellWidth];
 
 	// Размеры пузырей. Пузырь с фото включает и хвостик (он выступает за край фото).
 	CGFloat photoBubbleWidth = photoSize.width + [MAPhotoBubbleView tailWidth];
@@ -264,12 +241,13 @@ static const CGFloat kIconSpacing = 4;
 	}
 	if (showTextBubble) {
 		self.bubbleView.frame = CGRectMake(textBubbleX, y, textBubbleWidth, textBubbleHeight);
-		self.messageLabel.frame = CGRectMake(leftPadding, kBubblePaddingTop, textSize.width, textSize.height);
+		self.markdownView.frame = CGRectMake(leftPadding, kBubblePaddingTop, textSize.width, textSize.height);
 		leftEdge = MIN(leftEdge, textBubbleX);
 		rightEdge = MAX(rightEdge, textBubbleX + textBubbleWidth);
 		y += textBubbleHeight;
 	}
 
+	[self.markdownView displayDocument:document maxWidth:maxBubbleWidth];
 	self.currentMessage = message;
 	self.editHandler = editHandler;
 	BOOL hasCopyableText = (message.content.length > 0);
@@ -298,7 +276,7 @@ static const CGFloat kIconSpacing = 4;
 			cursorX -= kIconSpacing;
 		}
 		self.timeLabel.textAlignment = NSTextAlignmentRight;
-		self.timeLabel.frame = CGRectMake(leftEdge, timeRowY, cursorX - leftEdge, kTimeLabelHeight);
+		self.timeLabel.frame = CGRectMake(cursorX - 44, timeRowY, 44, kTimeLabelHeight);
 	} else {
 		// Чужие сообщения: копирование у левого края, время — правее (без
 		// карандаша — showEditButton здесь всегда NO).
@@ -308,7 +286,7 @@ static const CGFloat kIconSpacing = 4;
 			cursorX += kCopyButtonSize + kIconSpacing;
 		}
 		self.timeLabel.textAlignment = NSTextAlignmentLeft;
-		self.timeLabel.frame = CGRectMake(cursorX, timeRowY, rightEdge - cursorX, kTimeLabelHeight);
+		self.timeLabel.frame = CGRectMake(cursorX, timeRowY, 44, kTimeLabelHeight);
 	}
 }
 

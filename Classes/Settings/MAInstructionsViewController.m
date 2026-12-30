@@ -2,11 +2,11 @@
 #import "MALocalization.h"
 #import "MAInstructionsStore.h"
 #import "MATheme.h"
+#import "MAWindowLayout.h"
 
 @interface MAInstructionsViewController () <UITextViewDelegate>
 @property (nonatomic, strong) UITextView *textView;
-@property (nonatomic, strong) UILabel *placeholderLabel;
-@property (nonatomic, assign) CGFloat keyboardHeight;
+@property (nonatomic, assign) CGRect keyboardScreenFrame;
 @end
 
 @implementation MAInstructionsViewController
@@ -41,16 +41,6 @@
 	self.textView.text = [MAInstructionsStore sharedStore].instructions;
 	[self.view addSubview:self.textView];
 
-	// У UITextView нет placeholder'а — рисуем свой поверх.
-	self.placeholderLabel = [[UILabel alloc] init];
-	self.placeholderLabel.text = MALocalizedString(@"Например: отвечай кратко и по-русски, обращайся на «ты», не извиняйся без причины.");
-	self.placeholderLabel.font = self.textView.font;
-	self.placeholderLabel.textColor = theme.placeholderTextColor;
-	self.placeholderLabel.numberOfLines = 0;
-	self.placeholderLabel.backgroundColor = [UIColor clearColor];
-	self.placeholderLabel.userInteractionEnabled = NO;
-	[self.view addSubview:self.placeholderLabel];
-
 	self.navigationItem.rightBarButtonItem =
 		[[UIBarButtonItem alloc] initWithTitle:MALocalizedString(@"Очистить")
 		                                  style:UIBarButtonItemStylePlain
@@ -60,7 +50,7 @@
 
 	[[NSNotificationCenter defaultCenter] addObserver:self
 	                                          selector:@selector(keyboardWillChange:)
-	                                              name:UIKeyboardWillShowNotification
+	                                              name:UIKeyboardWillChangeFrameNotification
 	                                            object:nil];
 	[[NSNotificationCenter defaultCenter] addObserver:self
 	                                          selector:@selector(keyboardWillChange:)
@@ -78,26 +68,26 @@
 
 - (void)viewWillDisappear:(BOOL)animated {
 	[super viewWillDisappear:animated];
+	[self.textView resignFirstResponder];
+	self.keyboardScreenFrame = CGRectZero;
 	[MAInstructionsStore sharedStore].instructions = self.textView.text;
 	[[MAInstructionsStore sharedStore] synchronize];
 }
 
 - (void)viewDidLayoutSubviews {
 	[super viewDidLayoutSubviews];
-	CGRect bounds = self.view.bounds;
-	CGFloat height = MAX(0, bounds.size.height - self.keyboardHeight);
-	self.textView.frame = CGRectMake(0, 0, bounds.size.width, height);
-
-	CGFloat labelWidth = bounds.size.width - 2 * 13;
-	CGSize labelSize = [self.placeholderLabel sizeThatFits:CGSizeMake(labelWidth, CGFLOAT_MAX)];
-	self.placeholderLabel.frame = CGRectMake(13, 8, labelWidth, labelSize.height);
+	CGRect bounds = MAUsableBounds(self.view);
+	CGFloat height = MAVisibleHeight(self.view, bounds, self.keyboardScreenFrame, 44);
+	CGFloat width = MIN(720, MAContentWidth(bounds.size.width));
+	CGFloat x = floor(CGRectGetMidX(bounds) - width / 2);
+	self.textView.frame = CGRectMake(x, bounds.origin.y, width, height);
 }
 
 #pragma mark - Состояние
 
 - (void)refreshState {
-	self.placeholderLabel.hidden = (self.textView.text.length > 0);
 	self.navigationItem.rightBarButtonItem.enabled = (self.textView.text.length > 0);
+	if ([MATheme sharedTheme].expressive) [self.navigationController.view setNeedsLayout];
 }
 
 - (void)clearTapped {
@@ -117,10 +107,9 @@
 #pragma mark - Клавиатура
 
 - (void)keyboardWillChange:(NSNotification *)notification {
-	CGRect keyboardFrame = [notification.userInfo[UIKeyboardFrameEndUserInfoKey] CGRectValue];
-	CGRect inView = [self.view convertRect:keyboardFrame fromView:nil];
-	BOOL showing = [notification.name isEqualToString:UIKeyboardWillShowNotification];
-	self.keyboardHeight = showing ? MAX(0, self.view.bounds.size.height - CGRectGetMinY(inView)) : 0;
+	BOOL hiding = [notification.name isEqualToString:UIKeyboardWillHideNotification];
+	if (!hiding && !self.textView.isFirstResponder) return;
+	self.keyboardScreenFrame = hiding ? CGRectZero : [notification.userInfo[UIKeyboardFrameEndUserInfoKey] CGRectValue];
 
 	NSTimeInterval duration = [notification.userInfo[UIKeyboardAnimationDurationUserInfoKey] doubleValue];
 	[UIView animateWithDuration:duration animations:^{

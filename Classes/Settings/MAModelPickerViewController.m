@@ -31,8 +31,9 @@ static NSString *const kModelCellIdentifier = @"ModelCell";
 	return 1;
 }
 
-- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
-	return self.models.count;
+- (void)viewDidLoad {
+	[super viewDidLoad];
+	[self configureItems:self.models searchLabel:MALocalizedString(@"Поиск модели")];
 }
 
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
@@ -41,7 +42,7 @@ static NSString *const kModelCellIdentifier = @"ModelCell";
 		cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault
 		                              reuseIdentifier:MAThemedReuseID(kModelCellIdentifier)];
 	}
-	NSString *model = self.models[indexPath.row];
+	NSString *model = self.visibleItems[indexPath.row];
 	cell.textLabel.text = model;
 	cell.textLabel.adjustsFontSizeToFitWidth = YES;
 	cell.textLabel.minimumScaleFactor = 0.6;
@@ -53,7 +54,7 @@ static NSString *const kModelCellIdentifier = @"ModelCell";
 
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
 	[tableView deselectRowAtIndexPath:indexPath animated:YES];
-	NSString *model = self.models[indexPath.row];
+	NSString *model = self.visibleItems[indexPath.row];
 	if (self.onSelect) self.onSelect(model);
 	[self.navigationController popViewControllerAnimated:YES];
 }

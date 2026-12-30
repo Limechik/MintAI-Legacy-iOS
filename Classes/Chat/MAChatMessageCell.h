@@ -9,7 +9,7 @@
 // editHandler вызывается по тапу на иконку карандаша — она показывается
 // только у сообщений пользователя (см. -configureWithMessage:editHandler:
 // в реализации). У сообщений ассистента можно передать nil.
-- (void)configureWithMessage:(MAMessage *)message editHandler:(void (^)(void))editHandler;
+- (void)configureWithMessage:(MAMessage *)message editHandler:(void (^)(void))editHandler tableViewWidth:(CGFloat)cellWidth;
 
 + (CGFloat)heightForMessage:(MAMessage *)message tableViewWidth:(CGFloat)width;
 

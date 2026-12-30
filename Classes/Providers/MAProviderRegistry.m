@@ -1,11 +1,11 @@
 #import "MAProviderRegistry.h"
+#import "MAOpenAICompatibleProvider.h"
 #import "MADeepSeekProvider.h"
 #import "MAOpenAIProvider.h"
 #import "MAClaudeProvider.h"
 #import "MAOpenRouterProvider.h"
 #import "MAMistralProvider.h"
 #import "MAGeminiProvider.h"
-#import "MAOpenCodeZenProvider.h"
 #import "MALocalProvider.h"
 #import "MACustomProvider.h"
 #import "MAKeychain.h"
@@ -33,20 +33,41 @@ static NSString *const kActiveProviderDefaultsKey = @"MAActiveProviderIdentifier
 			[[MAOpenRouterProvider alloc] init],
 			[[MAMistralProvider alloc] init],
 			[[MAGeminiProvider alloc] init],
-			[[MAOpenCodeZenProvider alloc] init],
 			[[MALocalProvider alloc] init],
 			[[MACustomProvider alloc] init],
 		];
 
+		_providers = [_providers arrayByAddingObjectsFromArray:[self catalogProviders]];
 		for (id<MAProvider> provider in self.providers) {
 			[self loadPersistedSettingsIntoProvider:provider];
 		}
 
 		NSString *savedIdentifier = [[NSUserDefaults standardUserDefaults] stringForKey:kActiveProviderDefaultsKey];
 		id<MAProvider> savedProvider = savedIdentifier ? [self providerWithIdentifier:savedIdentifier] : nil;
-		_activeProvider = savedProvider ?: ((self.providers.count > 0) ? self.providers[0] : nil);
+		// Если выбранного профиля больше нет, не отправляем беседу другому сервису.
+		_activeProvider = savedIdentifier ? savedProvider : (self.providers.count ? self.providers[0] : nil);
 	}
 	return self;
+}
+
+- (NSArray *)catalogProviders {
+	NSString *path = [[NSBundle mainBundle] pathForResource:@"Providers" ofType:@"json"];
+	NSData *data = path ? [NSData dataWithContentsOfFile:path] : nil;
+	NSArray *rows = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL] : nil;
+	if (![rows isKindOfClass:[NSArray class]]) return @[];
+
+	NSMutableArray *providers = [NSMutableArray arrayWithCapacity:rows.count];
+	for (NSDictionary *row in rows) {
+		if (![row isKindOfClass:[NSDictionary class]]) continue;
+		NSArray *models = row[@"models"];
+		if (![models isKindOfClass:[NSArray class]] || !models.count) continue;
+		MAOpenAICompatibleProvider *provider = [[MAOpenAICompatibleProvider alloc]
+			initWithIdentifier:[@"models.dev." stringByAppendingString:row[@"id"]]
+			displayName:row[@"name"] baseURLString:row[@"url"] model:models[0]];
+		provider.catalogModels = models;
+		[providers addObject:provider];
+	}
+	return providers;
 }
 
 - (void)setActiveProvider:(id<MAProvider>)activeProvider {
@@ -79,15 +100,16 @@ static NSString *const kActiveProviderDefaultsKey = @"MAActiveProviderIdentifier
 }
 
 - (void)loadPersistedSettingsIntoProvider:(id<MAProvider>)provider {
+	NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+	NSString *savedBaseURL = [defaults stringForKey:[self baseURLDefaultsKeyForProvider:provider]];
+	// При сохранении профиля всегда записывается URL. Пропускаем сотни пустых запросов в Keychain.
+	if (!savedBaseURL && [provider.identifier hasPrefix:@"models.dev."]) return;
 	NSString *savedKey = [MAKeychain stringForKey:[self apiKeyKeychainKeyForProvider:provider]];
 	if (savedKey.length > 0) {
 		provider.apiKey = savedKey;
 	}
 
-	NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
-
-	NSString *savedBaseURL = [defaults stringForKey:[self baseURLDefaultsKeyForProvider:provider]];
-	if (savedBaseURL.length > 0) {
+	if (savedBaseURL.length > 0 || (savedBaseURL && [provider.identifier hasPrefix:@"models.dev."])) {
 		provider.baseURLString = savedBaseURL;
 	}
 

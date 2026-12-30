@@ -3,15 +3,7 @@
 
 #include <stddef.h>
 
-// Движок распознавания речи на устройстве — каркас.
-//
-// Что уже работает: загрузка файла модели (пока только проверка, что он есть и не
-// пустой), проверка входа, извлечение признаков (MAFbank) и CMVN.
-// Чего ещё нет: самой нейросети и декодера. Пока на этом месте возвращается
-// MASTT_ERR_NOT_IMPLEMENTED — формат файла модели и её инференс добавятся вместе с
-// выбранной моделью, интерфейс при этом не изменится.
-//
-// Чистый C без Foundation. Один движок — один поток (внутри рабочие буферы).
+// Локальный Whisper Tiny Q5_1. Один движок обслуживает одну последовательную очередь.
 
 #ifdef __cplusplus
 extern "C" {
@@ -23,7 +15,7 @@ typedef enum {
 	MASTT_ERR_BAD_MODEL = 2,        // файл есть, но не читается или пуст
 	MASTT_ERR_BAD_INPUT = 3,        // неверные аргументы / не та частота дискретизации
 	MASTT_ERR_NO_SPEECH = 4,        // запись слишком короткая или тихая
-	MASTT_ERR_NOT_IMPLEMENTED = 5,  // инференс модели ещё не написан
+	MASTT_ERR_DECODE = 5,
 	MASTT_ERR_MEMORY = 6,
 	MASTT_ERR_CANCELLED = 7,
 } MASttStatus;
@@ -39,6 +31,7 @@ int MASttEngineMaxSeconds(void);
 // NULL при ошибке; причина — в *status (можно передать NULL).
 MASttEngine *MASttEngineLoad(const char *modelPath, MASttStatus *status);
 void MASttEngineFree(MASttEngine *engine);
+void MASttEngineSetLanguage(MASttEngine *engine, const char *language);
 
 // Распознаёт моно-сигнал float [-1, 1]. Текст (UTF-8, с завершающим нулём) пишется в
 // outText (не больше outCapacity байт). cancel — необязательный флаг: если его

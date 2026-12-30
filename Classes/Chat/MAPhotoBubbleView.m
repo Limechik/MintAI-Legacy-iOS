@@ -1,4 +1,5 @@
 #import "MAPhotoBubbleView.h"
+#import "MATheme.h"
 #import <QuartzCore/QuartzCore.h>
 
 // Размеры подобраны по эталону — фото в Сообщениях iOS 6.
@@ -19,7 +20,7 @@ static const CGFloat kGlossInsetTop = 2;
 @implementation MAPhotoBubbleView
 
 + (CGFloat)tailWidth {
-	return kTailWidth;
+	return [MATheme sharedTheme].expressive ? 0 : kTailWidth;
 }
 
 - (instancetype)initWithFrame:(CGRect)frame {
@@ -126,7 +127,11 @@ static const CGFloat kGlossInsetTop = 2;
 	self.imageView.frame = bounds;
 
 	// Контур — на полпикселя внутрь, чтобы обводка целиком попала в bounds.
-	UIBezierPath *path = [[self class] bubblePathInRect:CGRectInset(bounds, 0.5, 0.5) tailOnRight:self.tailOnRight];
+	BOOL expressive = [MATheme sharedTheme].expressive;
+	self.glossLayer.hidden = expressive;
+	self.borderLayer.hidden = expressive;
+	UIBezierPath *path = expressive ? [UIBezierPath bezierPathWithRoundedRect:bounds cornerRadius:20]
+		: [[self class] bubblePathInRect:CGRectInset(bounds, 0.5, 0.5) tailOnRight:self.tailOnRight];
 	self.maskLayer.frame = bounds;
 	self.maskLayer.path = path.CGPath;
 	self.borderLayer.frame = bounds;

@@ -6,9 +6,7 @@ typedef void (^MAOnDeviceCompletion)(NSString *text, NSError *error);
 // пишет MAVoiceService в локальном режиме), гоняет его через движок MASttEngine
 // в фоновом потоке и отдаёт текст на main thread.
 //
-// Файл модели лежит в Documents/stt/model.bin. Пока движок — каркас без нейросети:
-// запись проходит весь путь до признаков, а на месте текста возвращается ошибка
-// «декодер ещё не готов» (см. MASttEngine.h).
+// Многоязычная модель входит в комплект приложения.
 @interface MAOnDeviceRecognizer : NSObject
 
 + (instancetype)sharedRecognizer;
@@ -23,6 +21,7 @@ typedef void (^MAOnDeviceCompletion)(NSString *text, NSError *error);
 - (void)reloadModel;
 
 // completion вызывается на main thread: либо текст, либо ошибка.
-- (void)transcribeWAVAtPath:(NSString *)path completion:(MAOnDeviceCompletion)completion;
+- (void)transcribeWAVAtPath:(NSString *)path language:(NSString *)language completion:(MAOnDeviceCompletion)completion;
+- (void)cancel;
 
 @end

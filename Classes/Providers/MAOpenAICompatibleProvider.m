@@ -2,6 +2,7 @@
 #import "MALocalization.h"
 #import "MAMessage.h"
 #import "MAHTTPClient.h"
+#import "MAChatStream.h"
 
 @implementation MAOpenAICompatibleProvider
 
@@ -39,22 +40,37 @@
 #pragma mark - MAProvider
 
 - (void)sendMessages:(NSArray *)messages completion:(MAProviderCompletion)completion {
+	[self requestMessages:messages forCall:NO progress:nil completion:completion];
+}
+
+- (id<MACancellableRequest>)sendMessages:(NSArray *)messages progress:(MAProviderProgress)progress
+                             completion:(MAProviderCompletion)completion {
+	return [self requestMessages:messages forCall:NO progress:progress completion:completion];
+}
+
+- (id<MACancellableRequest>)sendCallMessages:(NSArray *)messages completion:(MAProviderCompletion)completion {
+	return [self requestMessages:messages forCall:YES progress:nil completion:completion];
+}
+
+- (id<MACancellableRequest>)requestMessages:(NSArray *)messages forCall:(BOOL)forCall
+                                  progress:(MAProviderProgress)progress completion:(MAProviderCompletion)completion {
 	if (self.requiresAPIKey && self.apiKey.length == 0) {
 		NSError *error = [NSError errorWithDomain:MAProviderErrorDomain
 		                                      code:MAProviderErrorMissingAPIKey
 		                                  userInfo:@{NSLocalizedDescriptionKey: MALocalizedString(@"Не указан API-ключ")}];
 		if (completion) completion(nil, error);
-		return;
+		return nil;
 	}
 
 	NSString *urlString = [self chatCompletionsURLString];
 	NSURL *url = [NSURL URLWithString:urlString];
-	if (!url || urlString.length == 0) {
+	if (!url || urlString.length == 0 ||
+	    (self.catalogModels && (!url.host.length || ![url.scheme.lowercaseString isEqualToString:@"https"]))) {
 		NSError *error = [NSError errorWithDomain:MAProviderErrorDomain
 		                                      code:MAProviderErrorInvalidURL
 		                                  userInfo:@{NSLocalizedDescriptionKey: MALocalizedString(@"Некорректный URL сервера")}];
 		if (completion) completion(nil, error);
-		return;
+		return nil;
 	}
 
 	NSMutableArray *payloadMessages = [NSMutableArray arrayWithCapacity:messages.count];
@@ -85,12 +101,13 @@
 	NSMutableDictionary *body = [NSMutableDictionary dictionary];
 	body[@"model"] = self.model ?: @"";
 	body[@"messages"] = payloadMessages;
+	if (progress) body[@"stream"] = @(YES);
 
 	NSError *jsonError = nil;
 	NSData *bodyData = [NSJSONSerialization dataWithJSONObject:body options:0 error:&jsonError];
 	if (!bodyData) {
 		if (completion) completion(nil, jsonError);
-		return;
+		return nil;
 	}
 
 	NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url];
@@ -106,10 +123,11 @@
 		[request setValue:value forHTTPHeaderField:key];
 	}];
 
-	[MAHTTPClient sendAsynchronousRequest:request
-	                            completion:^(NSURLResponse *response, NSData *data, NSError *connectionError) {
+	MAHTTPCompletion handler = ^(NSURLResponse *response, NSData *data, NSError *connectionError) {
 		[self handleResponse:response data:data error:connectionError completion:completion];
-	}];
+	};
+	if (forCall) return [MAHTTPClient sendVoiceRequest:request completion:handler];
+	return [MAChatStream send:request progress:progress completion:completion fallback:handler];
 }
 
 #pragma mark - Response parsing
@@ -172,6 +190,7 @@
 	NSDictionary *firstChoice = choices[0];
 	if (![firstChoice isKindOfClass:[NSDictionary class]]) return nil;
 	NSDictionary *message = firstChoice[@"message"];
+	if (![message isKindOfClass:[NSDictionary class]]) return nil;
 	NSString *content = message[@"content"];
 	if (![content isKindOfClass:[NSString class]]) return nil;
 	return content;

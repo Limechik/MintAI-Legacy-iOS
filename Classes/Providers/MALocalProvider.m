@@ -33,13 +33,34 @@ static const NSTimeInterval kModelsRequestTimeout = 15;
 #pragma mark - Чат
 
 - (void)sendMessages:(NSArray *)messages completion:(MAProviderCompletion)completion {
-	[super sendMessages:messages completion:^(NSString *replyText, NSError *error) {
+	[self sendMessages:messages progress:nil completion:completion];
+}
+
+- (id<MACancellableRequest>)sendMessages:(NSArray *)messages progress:(MAProviderProgress)progress
+                             completion:(MAProviderCompletion)completion {
+	MAProviderProgress visible = nil;
+	if (progress) visible = ^(NSString *text) {
+		NSString *prefix = [text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+		// The opening tag itself may arrive one character at a time.
+		if ([@"<think>" hasPrefix:prefix]) return;
+		NSString *filtered = [MALocalProvider replyByRemovingThinking:text];
+		if ([prefix hasPrefix:@"<think>"] && [filtered isEqualToString:text]) return;
+		progress(filtered);
+	};
+	return [super sendMessages:messages progress:visible completion:^(NSString *replyText, NSError *error) {
 		if (!completion) return;
 		if (error) {
 			completion(nil, [self friendlyErrorFromError:error]);
 			return;
 		}
 		completion([MALocalProvider replyByRemovingThinking:replyText], nil);
+	}];
+}
+
+- (id<MACancellableRequest>)sendCallMessages:(NSArray *)messages completion:(MAProviderCompletion)completion {
+	return [super sendCallMessages:messages completion:^(NSString *reply, NSError *error) {
+		if (completion) completion([MALocalProvider replyByRemovingThinking:reply],
+		                           error ? [self friendlyErrorFromError:error] : nil);
 	}];
 }
 

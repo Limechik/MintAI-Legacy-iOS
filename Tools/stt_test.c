@@ -1,5 +1,5 @@
 // Проверки распознавания на устройстве: признаки (MAFbank), разбор WAV (MAWav),
-// каркас движка (MASttEngine). Запуск: make test  (AddressSanitizer + UBSan)
+// загрузка Whisper Tiny и проверка входа. Для фразы: ./stt_test запись.wav ru
 #include "MAFbank.h"
 #include "MAWav.h"
 #include "MASttEngine.h"
@@ -267,9 +267,11 @@ static void testEngine(void) {
 	writeFile(path, NULL, 0);
 	CHECK(MASttEngineLoad(path, &st) == NULL && st == MASTT_ERR_BAD_MODEL, "пустой файл модели");
 	writeFile(path, "MODEL", 5);
-	MASttEngine *e = MASttEngineLoad(path, &st);
-	CHECK(e != NULL && st == MASTT_OK, "непустой файл загружается");
+	CHECK(!MASttEngineLoad(path, &st) && st == MASTT_ERR_BAD_MODEL, "посторонний файл отвергнут");
 	unlink(path);
+	MASttEngine *e = MASttEngineLoad("../Resources/ggml-tiny-q5_1.bin", &st);
+	CHECK(e != NULL && st == MASTT_OK, "Whisper Tiny загружается");
+	if (!e) return;
 
 	char text[64];
 	size_t n = 16000;
@@ -277,7 +279,6 @@ static void testEngine(void) {
 	float *quiet = (float *)calloc(n, sizeof(float));
 	volatile int cancel = 0;
 
-	CHECK(MASttEngineTranscribe(e, tone, n, 16000, NULL, text, sizeof text) == MASTT_ERR_NOT_IMPLEMENTED, "речеподобный сигнал доходит до декодера");
 	CHECK(MASttEngineTranscribe(e, quiet, n, 16000, NULL, text, sizeof text) == MASTT_ERR_NO_SPEECH, "тишина");
 	CHECK(MASttEngineTranscribe(e, tone, 1000, 16000, NULL, text, sizeof text) == MASTT_ERR_NO_SPEECH, "слишком коротко");
 	CHECK(MASttEngineTranscribe(e, tone, n, 44100, NULL, text, sizeof text) == MASTT_ERR_BAD_INPUT, "не та частота");
@@ -287,7 +288,7 @@ static void testEngine(void) {
 	cancel = 1;
 	CHECK(MASttEngineTranscribe(e, tone, n, 16000, &cancel, text, sizeof text) == MASTT_ERR_CANCELLED, "флаг отмены");
 	cancel = 0;
-	CHECK(text[0] == '\0' || 1, "текст не определён при ошибке");
+	CHECK(text[0] == '\0', "после отмены буфер пуст");
 
 	size_t tooLong = (size_t)(MASttEngineMaxSeconds() + 1) * 16000;
 	float *big = (float *)calloc(tooLong, sizeof(float));
@@ -298,7 +299,27 @@ static void testEngine(void) {
 	MASttEngineFree(NULL);
 }
 
-int main(void) {
+static int recognize(const char *path, const char *language) {
+	FILE *fp = fopen(path, "rb");
+	if (!fp) return 1;
+	unsigned char data[400000];
+	size_t size = fread(data, 1, sizeof data, fp);
+	fclose(fp);
+	MAWavInfo info;
+	if (MAWavParse(data, size, &info) != MAWAV_OK) return 1;
+	float samples[16000 * 12];
+	size_t n = MAWavDecodeMono(data, size, &info, samples, 16000 * 12);
+	MASttEngine *engine = MASttEngineLoad("../Resources/ggml-tiny-q5_1.bin", NULL);
+	MASttEngineSetLanguage(engine, language);
+	char text[4096];
+	MASttStatus status = MASttEngineTranscribe(engine, samples, n, info.sample_rate, NULL, text, sizeof text);
+	MASttEngineFree(engine);
+	printf("STT %d: %s\n", status, text);
+	return status;
+}
+
+int main(int argc, char **argv) {
+	if (argc > 1) return recognize(argv[1], argc > 2 ? argv[2] : "ru");
 	testFbankConfig();
 	testFbankFrames();
 	testFbankTone();

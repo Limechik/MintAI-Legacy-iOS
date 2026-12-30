@@ -1,12 +1,18 @@
 #import "MAChatViewController.h"
+#import "MAMaterialDialog.h"
+#import "MAWindowLayout.h"
 #import "MALocalization.h"
 #import "MATheme.h"
+#import "MAMaterialArtwork.h"
+#import "MAMaterialMotion.h"
 #import "MAChatMessageCell.h"
 #import "MAChatImageCell.h"
 #import "MAChatItem.h"
 #import "MAProviderRegistry.h"
+#import "MAProvidersSettingsViewController.h"
 #import "MAImageProviderRegistry.h"
 #import "MAProvider.h"
+#import "MAChatStream.h"
 #import "MAImageProvider.h"
 #import "MAMessage.h"
 #import "MAChatSession.h"
@@ -14,12 +20,22 @@
 #import "MAPrivacySettings.h"
 #import "MAWallpaperStore.h"
 #import "MAVoiceService.h"
+#import "MACallOptions.h"
+#import "MACallViewController.h"
+#import "MASttEngine.h"
 #import "MAInstructionsStore.h"
 #import <QuartzCore/QuartzCore.h>
 
+// Декларации для сборки armv7 на SDK 6.1. Реализация есть начиная с iOS 7.
+#if __IPHONE_OS_VERSION_MAX_ALLOWED < 70000
+@interface UIViewController (MAIOS7Layout)
+@property(nonatomic) NSUInteger edgesForExtendedLayout;
+@property(nonatomic) BOOL automaticallyAdjustsScrollViewInsets;
+@end
+#endif
+
 static NSString *const kMessageCellIdentifier = @"MessageCell";
 static NSString *const kImageCellIdentifier = @"ImageCell";
-static const CGFloat kInputBarHeight = 44.0;
 static const CGFloat kAttachmentBarHeight = 60.0;
 
 @interface MAChatViewController () <UITableViewDataSource, UITableViewDelegate, UITextFieldDelegate,
@@ -32,20 +48,29 @@ static const CGFloat kAttachmentBarHeight = 60.0;
 @property (nonatomic, strong) UITextField *inputField;
 @property (nonatomic, strong) UIButton *sendButton;
 
-// Голосовой режим: микрофон запускает/останавливает запись, распознанный
-// текст сразу отправляется, а ответ ИИ озвучивается (см. MAVoiceService).
+// Голосовой ввод дополняет черновик. Отправка только по явной команде.
 @property (nonatomic, strong) UIButton *micButton;
+@property (nonatomic, strong) UIButton *cancelVoiceButton;
+@property (nonatomic, strong) UILabel *voiceLabel;
+@property (nonatomic, strong) UIProgressView *voiceMeter;
+@property (nonatomic, strong) NSTimer *recordTimer;
+@property (nonatomic, assign) NSUInteger dictationGeneration;
+@property (nonatomic, assign) NSRange dictationRange;
 @property (nonatomic, assign) BOOL nextSendIsVoice;
 @property (nonatomic, assign) BOOL isTranscribing;
 @property (nonatomic, strong) NSMutableArray *items; // MAChatItem*
 @property (nonatomic, assign) BOOL isSending;
-@property (nonatomic, assign) CGFloat keyboardHeight;
+@property (nonatomic, strong) id<MACancellableRequest> replyTask;
+@property (nonatomic, strong) MAChatItem *partialReply;
+@property (nonatomic, assign) NSUInteger replyGeneration;
+@property (nonatomic, assign) CGRect keyboardScreenFrame;
 
 // Плейсхолдер по центру ленты, пока в чате ещё нет ни одного сообщения —
 // "Привет! Я <провайдер>\nНапиши сообщение.". Скрывается, как только
 // появляется первый item, и обновляет текст при смене активного провайдера
 // (см. -updateEmptyState).
 @property (nonatomic, strong) UILabel *emptyStateLabel;
+@property (nonatomic, strong) UIImageView *welcomeMark;
 
 // Сессия истории, в которую пишется текущая переписка. nil, пока не
 // отправлено первое сообщение — создаётся лениво в -persistCurrentSession.
@@ -75,7 +100,11 @@ static const CGFloat kAttachmentBarHeight = 60.0;
 
 @end
 
-@implementation MAChatViewController
+@implementation MAChatViewController {
+	MAPhotoPresenter *_photoPresenter;
+	__weak MAChatItem *_appearingItem;
+	CFTimeInterval _revealDeadline;
+}
 
 - (instancetype)init {
 	self = [super init];
@@ -101,13 +130,23 @@ static const CGFloat kAttachmentBarHeight = 60.0;
 }
 
 - (void)dealloc {
+	[_replyTask cancel];
 	[[NSNotificationCenter defaultCenter] removeObserver:self];
+}
+
+- (BOOL)hasPendingConversation {
+	return self.isSending || self.inputField.text.length || self.pendingImage;
 }
 
 #pragma mark - Lifecycle
 
 - (void)viewDidLoad {
 	[super viewDidLoad];
+	// Рамки ленты и ввода задаём сами, внутри области между двумя барами.
+	if ([self respondsToSelector:@selector(setEdgesForExtendedLayout:)]) {
+		self.edgesForExtendedLayout = 0;
+		self.automaticallyAdjustsScrollViewInsets = NO;
+	}
 	self.view.backgroundColor = [MATheme sharedTheme].backgroundColor;
 
 	self.navigationItem.rightBarButtonItem =
@@ -135,10 +174,14 @@ static const CGFloat kAttachmentBarHeight = 60.0;
 	[self setupInputBar];
 	[self setupAttachmentBar];
 	[self updateTitleWithActiveProvider];
+	if (UI_USER_INTERFACE_IDIOM() == UIUserInterfaceIdiomPad) {
+		[[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(savedInAnotherPane:)
+			name:MAChatSessionSavedNotification object:nil];
+	}
 
 	[[NSNotificationCenter defaultCenter] addObserver:self
-	                                          selector:@selector(keyboardWillShow:)
-	                                              name:UIKeyboardWillShowNotification
+	                                          selector:@selector(keyboardWillChangeFrame:)
+	                                              name:UIKeyboardWillChangeFrameNotification
 	                                            object:nil];
 	[[NSNotificationCenter defaultCenter] addObserver:self
 	                                          selector:@selector(keyboardWillHide:)
@@ -148,6 +191,8 @@ static const CGFloat kAttachmentBarHeight = 60.0;
 	                                          selector:@selector(voiceStateDidChange:)
 	                                              name:MAVoiceStateDidChangeNotification
 	                                            object:nil];
+	[[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(appInactive:)
+		name:UIApplicationWillResignActiveNotification object:nil];
 	[[NSNotificationCenter defaultCenter] addObserver:self
 	                                          selector:@selector(wallpaperDidChange:)
 	                                              name:MAWallpaperDidChangeNotification
@@ -187,6 +232,23 @@ static const CGFloat kAttachmentBarHeight = 60.0;
 	}
 }
 
+- (void)viewWillDisappear:(BOOL)animated {
+	[self.inputField resignFirstResponder];
+	[self cancelDictation];
+	[super viewWillDisappear:animated];
+}
+
+- (void)viewDidDisappear:(BOOL)animated {
+	[super viewDidDisappear:animated];
+	// При переходе между полями на разных вкладках клавиатура может не закрыться.
+	self.keyboardScreenFrame = CGRectZero;
+	[self.view setNeedsLayout];
+}
+
+- (void)appInactive:(NSNotification *)note {
+	[self cancelDictation];
+}
+
 - (void)viewDidLayoutSubviews {
 	[super viewDidLayoutSubviews];
 	[self layoutContentViews];
@@ -223,7 +285,8 @@ static const CGFloat kAttachmentBarHeight = 60.0;
 	self.tableView.delegate = self;
 	self.tableView.backgroundColor = [UIColor clearColor];
 	self.tableView.separatorStyle = UITableViewCellSeparatorStyleNone;
-	self.tableView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+	// Перед изменением ширины запоминаем позицию в старой ленте вручную.
+	self.tableView.autoresizingMask = UIViewAutoresizingNone;
 	[self.tableView registerClass:[MAChatMessageCell class] forCellReuseIdentifier:kMessageCellIdentifier];
 	[self.tableView registerClass:[MAChatImageCell class] forCellReuseIdentifier:kImageCellIdentifier];
 	[self.view addSubview:self.tableView];
@@ -243,7 +306,32 @@ static const CGFloat kAttachmentBarHeight = 60.0;
 	self.emptyStateLabel.backgroundColor = [UIColor clearColor];
 	self.emptyStateLabel.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
 	[self.view addSubview:self.emptyStateLabel];
+	self.welcomeMark = [[UIImageView alloc] init];
+	[self.view addSubview:self.welcomeMark];
 	[self updateEmptyState];
+}
+
+- (void)applyInputFieldTheme {
+	MATheme *theme = [MATheme sharedTheme];
+	UITextField *field = self.inputField;
+	field.keyboardAppearance = theme.keyboardAppearance;
+	field.textColor = theme.primaryTextColor;
+	BOOL flat = theme.dark || theme.expressive;
+	field.borderStyle = flat ? UITextBorderStyleNone : UITextBorderStyleRoundedRect;
+	field.backgroundColor = theme.expressive ? theme.cellBackgroundColor : (theme.dark ? theme.cellSelectedColor : [UIColor clearColor]);
+	field.layer.cornerRadius = theme.expressive ? 24 : (theme.dark ? 8 : 0);
+	field.leftViewMode = flat ? UITextFieldViewModeAlways : UITextFieldViewModeNever;
+	field.leftView.frame = CGRectMake(0, 0, theme.expressive ? 16 : 8, 1);
+	field.rightViewMode = theme.expressive ? UITextFieldViewModeAlways : UITextFieldViewModeNever;
+	field.font = [UIFont systemFontOfSize:theme.expressive ? 16 : 14];
+	[self.plusButton setImage:(theme.expressive ? [MAMaterialArtwork button:MAMaterialAdd] : [UIImage imageNamed:@"Plus"]) forState:UIControlStateNormal];
+	[self.sendButton setImage:(self.isSending ? [MAMaterialArtwork button:MAMaterialStop] :
+		(theme.expressive ? [MAMaterialArtwork button:MAMaterialSend] : [UIImage imageNamed:@"Send"])) forState:UIControlStateNormal];
+	self.plusButton.accessibilityLabel = MALocalizedString(@"Действия");
+	self.sendButton.accessibilityLabel = MALocalizedString(self.isSending ? @"Остановить ответ" : @"Отправить");
+	self.welcomeMark.image = theme.expressive ? [MAMaterialArtwork rosette] : nil;
+	field.attributedPlaceholder = [[NSAttributedString alloc] initWithString:MALocalizedString(@"Сообщение…")
+		attributes:@{NSForegroundColorAttributeName: theme.secondaryTextColor}];
 }
 
 - (void)setupInputBar {
@@ -254,28 +342,38 @@ static const CGFloat kAttachmentBarHeight = 60.0;
 	// Кнопки — готовые круглые текстуры (Resources/Plus, Mic, MicRec, Send + @2x/@3x).
 	// Сама картинка 28pt, а область нажатия — вся высота панели (см. layoutContentViews).
 	self.plusButton = [UIButton buttonWithType:UIButtonTypeCustom];
-	[self.plusButton setImage:[UIImage imageNamed:@"Plus"] forState:UIControlStateNormal];
 	[self.plusButton addTarget:self action:@selector(plusTapped) forControlEvents:UIControlEventTouchUpInside];
 
 	self.inputField = [[UITextField alloc] init];
-	self.inputField.borderStyle = UITextBorderStyleRoundedRect;
-	self.inputField.placeholder = MALocalizedString(@"Сообщение…");
+	self.inputField.leftView = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 8, 1)];
+	self.inputField.contentVerticalAlignment = UIControlContentVerticalAlignmentCenter;
+	self.inputField.rightView = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 12, 1)];
 	self.inputField.delegate = self;
 	self.inputField.autoresizingMask = UIViewAutoresizingFlexibleWidth;
 	self.inputField.returnKeyType = UIReturnKeySend;
-	self.inputField.keyboardAppearance = [MATheme sharedTheme].keyboardAppearance;
 	self.inputField.enablesReturnKeyAutomatically = YES;
-	// Пустое поле — справа микрофон, есть текст — «Отправить».
 	[self.inputField addTarget:self action:@selector(inputTextChanged) forControlEvents:UIControlEventEditingChanged];
 
 	self.sendButton = [UIButton buttonWithType:UIButtonTypeCustom];
-	[self.sendButton setImage:[UIImage imageNamed:@"Send"] forState:UIControlStateNormal];
-	[self.sendButton addTarget:self action:@selector(sendTapped) forControlEvents:UIControlEventTouchUpInside];
+	[self applyInputFieldTheme];
+	[self.sendButton addTarget:self action:@selector(sendOrStopTapped) forControlEvents:UIControlEventTouchUpInside];
 	self.sendButton.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin;
 
 	self.micButton = [UIButton buttonWithType:UIButtonTypeCustom];
 	self.micButton.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin;
 	[self.micButton addTarget:self action:@selector(micTapped) forControlEvents:UIControlEventTouchUpInside];
+	self.cancelVoiceButton = [UIButton buttonWithType:UIButtonTypeCustom];
+	self.cancelVoiceButton.titleLabel.font = [UIFont boldSystemFontOfSize:14];
+	[self.cancelVoiceButton addTarget:self action:@selector(cancelDictation) forControlEvents:UIControlEventTouchUpInside];
+	self.voiceLabel = [[UILabel alloc] init];
+	self.voiceLabel.backgroundColor = [UIColor clearColor];
+	self.voiceLabel.textAlignment = NSTextAlignmentCenter;
+	self.voiceLabel.font = [UIFont boldSystemFontOfSize:14];
+	self.voiceLabel.adjustsFontSizeToFitWidth = YES;
+	self.voiceMeter = [[UIProgressView alloc] initWithProgressViewStyle:UIProgressViewStyleDefault];
+	[self.inputBar addSubview:self.voiceLabel];
+	[self.inputBar addSubview:self.voiceMeter];
+	[self.inputBar addSubview:self.cancelVoiceButton];
 	[self updateActionButtons];
 
 	[self.inputBar addSubview:self.plusButton];
@@ -313,38 +411,82 @@ static const CGFloat kAttachmentBarHeight = 60.0;
 	[self.view addSubview:self.attachmentBar];
 }
 
+- (void)layoutMessageList:(CGRect)frame {
+	UITableView *list = self.tableView;
+	CGFloat oldWidth = CGRectGetWidth(list.bounds);
+	BOOL widthChanged = oldWidth != frame.size.width;
+	if (!self.items.count || (!widthChanged && CGRectGetHeight(list.bounds) == frame.size.height)) {
+		list.frame = frame;
+		return;
+	}
+	BOOL atEnd = list.contentOffset.y + CGRectGetHeight(list.bounds) >= list.contentSize.height - 2;
+	if (!widthChanged) {
+		list.frame = frame;
+		if (atEnd && !list.dragging && !list.decelerating) {
+			list.contentOffset = CGPointMake(0, MAX(0, list.contentSize.height - frame.size.height));
+		}
+		return;
+	}
+	NSArray *visible = list.indexPathsForVisibleRows;
+	NSIndexPath *anchor = (!atEnd && visible.count) ? visible[0] : nil;
+	CGFloat delta = anchor ? list.contentOffset.y - CGRectGetMinY([list rectForRowAtIndexPath:anchor]) : 0;
+	list.frame = frame;
+	[list reloadData];
+	[list layoutIfNeeded];
+	CGFloat limit = MAX(0, list.contentSize.height - frame.size.height);
+	CGFloat y = atEnd ? limit : 0;
+	if (anchor && anchor.row < (NSInteger)self.items.count) {
+		CGRect row = [list rectForRowAtIndexPath:anchor];
+		y = MIN(limit, row.origin.y + MIN(delta, MAX(0, row.size.height - 1)));
+	}
+	list.contentOffset = CGPointMake(0, MAX(0, y));
+}
+
 - (void)layoutContentViews {
-	CGRect bounds = self.view.bounds;
+	CGRect bounds = MAUsableBounds(self.view);
+	if (CGRectIsEmpty(bounds)) return;
+	CGFloat width = MAContentWidth(bounds.size.width);
+	CGFloat x = bounds.origin.x + floor((bounds.size.width - width) / 2);
 	CGFloat attachmentHeight = self.pendingImage ? kAttachmentBarHeight : 0;
 
-	CGFloat bottomY = bounds.size.height - self.keyboardHeight;
-	CGFloat inputBarY = bottomY - kInputBarHeight;
+	BOOL expressive = [MATheme sharedTheme].expressive;
+	CGFloat barHeight = MAComposerHeight(width, expressive);
+	CGFloat bottomY = MAVisibleHeight(self.view, bounds, self.keyboardScreenFrame, barHeight);
+	CGFloat inputBarY = MAX(0, bottomY - barHeight);
+	if (inputBarY < attachmentHeight) attachmentHeight = 0;
 	CGFloat attachmentBarY = inputBarY - attachmentHeight;
 
-	self.inputBar.frame = CGRectMake(0, inputBarY, bounds.size.width, kInputBarHeight);
-	self.attachmentBar.frame = CGRectMake(0, attachmentBarY, bounds.size.width, attachmentHeight);
+	self.inputBar.frame = CGRectMake(x, bounds.origin.y + inputBarY, width, barHeight);
+	self.attachmentBar.frame = CGRectMake(x, bounds.origin.y + attachmentBarY, width, attachmentHeight);
 	self.attachmentBar.hidden = (attachmentHeight == 0);
-	self.tableView.frame = CGRectMake(0, 0, bounds.size.width, attachmentBarY);
+	[self layoutMessageList:CGRectMake(x, bounds.origin.y, width, attachmentBarY)];
 
-	CGFloat emptyStateInset = 32;
-	CGSize emptyStateSize = [self.emptyStateLabel sizeThatFits:CGSizeMake(bounds.size.width - 2 * emptyStateInset, CGFLOAT_MAX)];
-	self.emptyStateLabel.frame = CGRectMake(emptyStateInset,
-	                                         (attachmentBarY - emptyStateSize.height) / 2.0,
-	                                         bounds.size.width - 2 * emptyStateInset,
-	                                         emptyStateSize.height);
+	CGFloat labelWidth = MIN(480, MAX(1, width - 64));
+	CGSize emptyStateSize = [self.emptyStateLabel sizeThatFits:CGSizeMake(labelWidth, CGFLOAT_MAX)];
+	emptyStateSize.height = MIN(emptyStateSize.height, attachmentBarY);
+	BOOL showMark = expressive && !self.emptyStateLabel.hidden && attachmentBarY >= emptyStateSize.height + 136;
+	CGFloat labelY = bounds.origin.y + (attachmentBarY - emptyStateSize.height + (showMark ? 96 : 0)) / 2;
+	self.welcomeMark.hidden = !showMark;
+	self.welcomeMark.frame = CGRectMake(floor(CGRectGetMidX(bounds) - 40), labelY - 96, 80, 80);
+	self.emptyStateLabel.frame = CGRectMake(floor(CGRectGetMidX(bounds) - labelWidth / 2), labelY, labelWidth, emptyStateSize.height);
 
 	CGFloat margin = 8;
-	CGFloat buttonWidth = 40; // картинка 28pt по центру, остальное — запас на попадание пальцем
+	CGFloat buttonWidth = (expressive || width >= 600) ? 48 : 40;
+	CGFloat fieldInset = expressive ? 8 : 6;
 	CGFloat edge = 4;
 
-	// «Отправить» и микрофон занимают одно и то же место — виден один из двух.
-	CGFloat actionX = bounds.size.width - buttonWidth - edge;
+	CGFloat actionX = width - buttonWidth - edge;
 	CGFloat fieldX = edge + buttonWidth + 2;
 
-	self.plusButton.frame = CGRectMake(edge, 0, buttonWidth, kInputBarHeight);
-	self.sendButton.frame = CGRectMake(actionX, 0, buttonWidth, kInputBarHeight);
-	self.micButton.frame = CGRectMake(actionX, 0, buttonWidth, kInputBarHeight);
-	self.inputField.frame = CGRectMake(fieldX, 6, actionX - 2 - fieldX, kInputBarHeight - 12);
+	self.plusButton.frame = CGRectMake(edge, 0, buttonWidth, barHeight);
+	self.sendButton.frame = CGRectMake(actionX, 0, buttonWidth, barHeight);
+	CGFloat micX = (self.isSending || self.sendButton.hidden) ? actionX : actionX - buttonWidth;
+	self.micButton.frame = CGRectMake(micX, 0, buttonWidth, barHeight);
+	self.inputField.frame = CGRectMake(fieldX, fieldInset, MAX(0, micX - 2 - fieldX), barHeight - fieldInset * 2);
+	self.cancelVoiceButton.frame = CGRectMake(0, 0, 76, barHeight);
+	CGFloat statusWidth = (self.isTranscribing ? width - edge : actionX) - 80;
+	self.voiceLabel.frame = CGRectMake(76, self.isTranscribing ? 0 : -4, statusWidth, barHeight);
+	self.voiceMeter.frame = CGRectMake(82, barHeight / 2 + 9, statusWidth - 12, 8);
 
 	if (attachmentHeight > 0) {
 		CGFloat thumbSize = kAttachmentBarHeight - 2 * margin;
@@ -353,23 +495,21 @@ static const CGFloat kAttachmentBarHeight = 60.0;
 		[self.attachmentRemoveButton sizeToFit];
 		CGFloat removeX = margin * 2 + thumbSize;
 		self.attachmentRemoveButton.frame = CGRectMake(removeX, (kAttachmentBarHeight - 30) / 2.0,
-		                                                bounds.size.width - removeX - margin, 30);
+		                                                MIN(240, width - removeX - margin), 30);
 	}
 }
 
 #pragma mark - Keyboard
 
-- (void)keyboardWillShow:(NSNotification *)notification {
-	NSDictionary *info = notification.userInfo;
-	CGRect keyboardFrameEnd = [info[UIKeyboardFrameEndUserInfoKey] CGRectValue];
-	CGRect keyboardFrameInView = [self.view convertRect:keyboardFrameEnd fromView:nil];
-	CGFloat overlap = CGRectGetMaxY(self.view.bounds) - CGRectGetMinY(keyboardFrameInView);
-	self.keyboardHeight = MAX(overlap, 0);
+- (void)keyboardWillChangeFrame:(NSNotification *)notification {
+	if (!self.view.window || !self.inputField.isFirstResponder) return;
+	self.keyboardScreenFrame = [notification.userInfo[UIKeyboardFrameEndUserInfoKey] CGRectValue];
 	[self animateKeyboardChangeWithNotification:notification];
 }
 
 - (void)keyboardWillHide:(NSNotification *)notification {
-	self.keyboardHeight = 0;
+	if (CGRectIsEmpty(self.keyboardScreenFrame)) return;
+	self.keyboardScreenFrame = CGRectZero;
 	[self animateKeyboardChangeWithNotification:notification];
 }
 
@@ -401,16 +541,70 @@ static const CGFloat kAttachmentBarHeight = 60.0;
 	self.pendingImage = nil;
 }
 
+- (void)sendOrStopTapped {
+	if (self.isSending) [self finishReply];
+	else [self sendTapped];
+}
+
+- (void)showReplyText:(NSString *)text {
+	if (!text.length || [self.partialReply.message.content isEqualToString:text]) return;
+	UITableView *table = self.tableView;
+	CGPoint offset = table.contentOffset;
+	BOOL follow = !table.dragging && !table.decelerating &&
+		offset.y + table.bounds.size.height >= table.contentSize.height - 24;
+	MAMessage *message = [MAMessage messageWithRole:MAMessageRoleAssistant content:text];
+	MAChatItem *item = [MAChatItem textItemWithMessage:message];
+	NSUInteger row = self.partialReply ? [self.items indexOfObjectIdenticalTo:self.partialReply] : NSNotFound;
+	self.partialReply = item;
+	if (row == NSNotFound) {
+		[self.items addObject:item];
+		[table reloadData];
+	} else {
+		self.items[row] = item;
+		NSIndexPath *path = [NSIndexPath indexPathForRow:row inSection:0];
+		BOOL animations = [UIView areAnimationsEnabled];
+		[UIView setAnimationsEnabled:NO];
+		[table reloadRowsAtIndexPaths:@[path] withRowAnimation:UITableViewRowAnimationNone];
+		[UIView setAnimationsEnabled:animations];
+	}
+	[table layoutIfNeeded];
+	if (follow) table.contentOffset = CGPointMake(0, MAX(0,table.contentSize.height-table.bounds.size.height));
+	else if (!table.dragging && !table.decelerating)
+		table.contentOffset = CGPointMake(0, MIN(offset.y, MAX(0,table.contentSize.height-table.bounds.size.height)));
+}
+
+- (void)finishReply {
+	if (!self.isSending) return;
+	++self.replyGeneration;
+	[self.replyTask cancel];
+	self.replyTask = nil;
+	// Commit a partial answer once on Stop or interruption. Never speak it.
+	if (self.partialReply) [self persistCurrentSession];
+	self.partialReply = nil;
+	self.isSending = NO;
+	[self applyInputFieldTheme];
+	[self updateActionButtons];
+}
+
 - (void)sendTapped {
+	if (self.recordTimer || self.isTranscribing) return;
 	NSString *text = [self.inputField.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
 	UIImage *image = self.pendingImage;
 	if (text.length == 0 && !image) return;
 	if (self.isSending) return;
 
+	id<MAProvider> provider = [MAProviderRegistry sharedRegistry].activeProvider;
+	if (!provider) {
+		[self showAlertWithTitle:MALocalizedString(@"Нет провайдера") message:MALocalizedString(@"Выбери провайдера кнопкой сверху или в Settings.")];
+		return;
+	}
+
 	// Озвучиваем ответ, если включено «Озвучивать все ответы» или вопрос
 	// был надиктован голосом. Старую озвучку при новом сообщении обрываем.
 	[[MAVoiceService sharedService] stopSpeaking];
-	BOOL speakReply = self.nextSendIsVoice || [MAVoiceService sharedService].autoSpeak;
+	BOOL dictated = self.nextSendIsVoice;
+	BOOL speakReply = dictated || [MAVoiceService sharedService].autoSpeak;
+	MATTSVoice requestedVoice = [MASpeechOptions chat].voice;
 	self.nextSendIsVoice = NO;
 
 	MAMessage *userMessage = [MAMessage messageWithRole:MAMessageRoleUser content:text image:image];
@@ -419,18 +613,13 @@ static const CGFloat kAttachmentBarHeight = 60.0;
 	self.pendingImage = nil; // заодно обновит кнопки справа
 	[self updateActionButtons];
 	[self updateEmptyState];
-	[self.tableView reloadData];
-	[self scrollToBottomAnimated:YES];
+	[self revealLatestItem];
 	[self persistCurrentSession];
 
-	id<MAProvider> provider = [MAProviderRegistry sharedRegistry].activeProvider;
-	if (!provider) {
-		[self showAlertWithTitle:MALocalizedString(@"Нет провайдера") message:MALocalizedString(@"Выбери провайдера кнопкой сверху или в Settings.")];
-		return;
-	}
-
 	self.isSending = YES;
-	self.sendButton.enabled = NO;
+	NSUInteger generation = ++self.replyGeneration;
+	[self applyInputFieldTheme];
+	[self updateActionButtons];
 
 	NSArray *historySnapshot = [self providerMessages];
 
@@ -446,41 +635,36 @@ static const CGFloat kAttachmentBarHeight = 60.0;
 	}
 
 	__weak typeof(self) weakSelf = self;
-	[provider sendMessages:historySnapshot completion:^(NSString *replyText, NSError *error) {
+	MAProviderProgress progress = nil;
+	if ([MAChatStream enabled]) progress = ^(NSString *partial) {
+		__strong typeof(weakSelf) chat = weakSelf;
+		if (chat && chat.replyGeneration == generation) [chat showReplyText:partial];
+	};
+	id<MACancellableRequest> task = [provider sendMessages:historySnapshot progress:progress completion:^(NSString *replyText, NSError *error) {
 		__strong typeof(weakSelf) strongSelf = weakSelf;
-		if (!strongSelf) return;
-
-		strongSelf.isSending = NO;
-		strongSelf.sendButton.enabled = YES;
-
+		if (!strongSelf || generation != strongSelf.replyGeneration) return;
+		strongSelf.replyTask = nil;
+		if (!error) [strongSelf showReplyText:replyText];
+		[strongSelf finishReply];
 		if (error) {
 			[strongSelf showAlertWithTitle:MALocalizedString(@"Ошибка") message:error.localizedDescription];
 			return;
 		}
 
-		MAMessage *assistantMessage = [MAMessage messageWithRole:MAMessageRoleAssistant content:(replyText ?: @"")];
-		[strongSelf.items addObject:[MAChatItem textItemWithMessage:assistantMessage]];
-		[strongSelf updateEmptyState];
-		[strongSelf.tableView reloadData];
-		[strongSelf scrollToBottomAnimated:YES];
-		[strongSelf persistCurrentSession];
-
-		if (speakReply) {
+		// Не отправляем запоздалый ответ другому синтезатору после смены настроек.
+		if (speakReply && [MASpeechOptions chat].voice == requestedVoice &&
+		    (dictated || [MAVoiceService sharedService].autoSpeak) && strongSelf.view.window) {
 			[[MAVoiceService sharedService] speakText:replyText];
 		}
 	}];
+	if (generation == self.replyGeneration) self.replyTask = task;
 }
 
 #pragma mark - Голос
 
-// Справа от поля ввода — одна из двух кнопок:
-//  • поле пустое (и нет прикреплённого фото) — микрофон;
-//  • есть текст или фото — «Отправить».
-// Пока идёт запись или распознавание, всегда показываем микрофон, чтобы её можно
-// было остановить, даже если в поле что-то успели набрать.
 - (BOOL)shouldShowSendButton {
-	MAVoiceService *voice = [MAVoiceService sharedService];
-	if (voice.recording || self.isTranscribing) return NO;
+	if (self.isSending) return YES;
+	if (self.recordTimer || self.isTranscribing) return NO;
 
 	NSString *text = [self.inputField.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
 	return text.length > 0 || self.pendingImage != nil;
@@ -490,20 +674,41 @@ static const CGFloat kAttachmentBarHeight = 60.0;
 	MAVoiceService *voice = [MAVoiceService sharedService];
 
 	// Красный микрофон — идёт запись или ИИ говорит: тап по кнопке всё остановит.
-	BOOL stopState = voice.recording || voice.speaking;
-	[self.micButton setImage:[UIImage imageNamed:(stopState ? @"MicRec" : @"Mic")] forState:UIControlStateNormal];
-	self.micButton.enabled = !self.isTranscribing; // при распознавании кнопка тускнеет
-
-	BOOL showSend = [self shouldShowSendButton];
-	self.sendButton.hidden = !showSend;
-	self.micButton.hidden = showSend;
+	BOOL busy = self.recordTimer || self.isTranscribing;
+	BOOL stopState = self.recordTimer || voice.speaking;
+	BOOL expressive = [MATheme sharedTheme].expressive;
+	UIImage *mic = expressive ? [MAMaterialArtwork button:(stopState ? MAMaterialStop : MAMaterialMic)]
+		: [UIImage imageNamed:(stopState ? @"MicRec" : @"Mic")];
+	[self.micButton setImage:mic forState:UIControlStateNormal];
+	self.micButton.accessibilityLabel = MALocalizedString(stopState ? @"Остановить" : @"Микрофон");
+	BOOL wasHidden = self.sendButton.hidden;
+	self.sendButton.hidden = ![self shouldShowSendButton];
+	if (expressive && wasHidden != self.sendButton.hidden && !busy) {
+		if (wasHidden) [MAMaterialMotion pop:self.sendButton];
+		[MAMaterialMotion slide:self.micButton fromOffset:wasHidden ? 48 : -48];
+	}
+	self.micButton.hidden = self.isTranscribing || self.isSending;
+	self.inputField.hidden = self.plusButton.hidden = busy;
+	self.cancelVoiceButton.hidden = self.voiceLabel.hidden = !busy;
+	self.voiceMeter.hidden = !self.recordTimer;
+	[self.cancelVoiceButton setTitle:MALocalizedString(@"Отмена") forState:UIControlStateNormal];
+	[self.cancelVoiceButton setTitleColor:[MATheme sharedTheme].actionColor forState:UIControlStateNormal];
+	self.voiceLabel.textColor = [MATheme sharedTheme].primaryTextColor;
+	self.voiceMeter.progressTintColor = [MATheme sharedTheme].accentColor;
+	if (self.isTranscribing) self.voiceLabel.text = MALocalizedString(@"Распознаю…");
+	[self.view setNeedsLayout];
 }
 
 - (void)inputTextChanged {
+	if (!self.inputField.text.length) self.nextSendIsVoice = NO;
 	[self updateActionButtons];
 }
 
 - (void)voiceStateDidChange:(NSNotification *)notification {
+	if (self.recordTimer && ![MAVoiceService sharedService].recording) {
+		[self.recordTimer invalidate];
+		self.recordTimer = nil;
+	}
 	[self updateActionButtons];
 }
 
@@ -517,7 +722,9 @@ static const CGFloat kAttachmentBarHeight = 60.0;
 	self.attachmentBar.backgroundColor = theme.inputBarColor;
 	[self.attachmentBar viewWithTag:999].backgroundColor = theme.inputBarBorderColor;
 	self.attachmentThumbnail.backgroundColor = theme.thumbnailPlaceholderColor;
-	self.inputField.keyboardAppearance = theme.keyboardAppearance;
+	[self applyInputFieldTheme];
+	[self updateTitleWithActiveProvider];
+	[self updateActionButtons];
 	[self.tableView reloadData];
 }
 
@@ -536,14 +743,54 @@ static const CGFloat kAttachmentBarHeight = 60.0;
 - (void)languageDidChange:(NSNotification *)notification {
 	self.navigationItem.rightBarButtonItem.title = MALocalizedString(@"Провайдер");
 	self.navigationItem.leftBarButtonItem.accessibilityLabel = MALocalizedString(@"Новый чат");
-	self.inputField.placeholder = MALocalizedString(@"Сообщение…");
+	[self applyInputFieldTheme];
 	[self.attachmentRemoveButton setTitle:MALocalizedString(@"Убрать фото") forState:UIControlStateNormal];
 	[self updateTitleWithActiveProvider]; // заодно перерисует приветствие пустого чата
 	[self.view setNeedsLayout];
 }
 
-// Один тап — начать запись, второй — остановить, распознать и отправить.
-// Если ИИ сейчас говорит, тап по кнопке его затыкает.
+- (void)cancelDictation {
+	if (!self.recordTimer && !self.isTranscribing) return;
+	self.dictationGeneration++;
+	[self.recordTimer invalidate];
+	self.recordTimer = nil;
+	MAVoiceService *voice = [MAVoiceService sharedService];
+	if (self.isTranscribing) [voice cancelTranscription];
+	self.isTranscribing = NO;
+	[voice cancelRecording];
+	[self updateActionButtons];
+}
+
+- (void)updateRecording:(NSTimer *)timer {
+	MAVoiceService *voice = [MAVoiceService sharedService];
+	NSTimeInterval seconds = voice.recordingDuration;
+	self.voiceMeter.progress = voice.recordingLevel;
+	int limit = MASttEngineMaxSeconds();
+	self.voiceLabel.text = [NSString stringWithFormat:@"%@  0:%02d / 0:%02d",
+		MALocalizedString(@"Запись"), (int)seconds, limit];
+	if (seconds >= limit) [self micTapped];
+}
+
+- (void)insertDictation:(NSString *)text {
+	NSString *draft = self.inputField.text ?: @"";
+	NSRange range = self.dictationRange;
+	if (NSMaxRange(range) > draft.length) range = NSMakeRange(draft.length, 0);
+	NSString *before = [draft substringToIndex:range.location];
+	NSString *after = [draft substringFromIndex:NSMaxRange(range)];
+	NSCharacterSet *spaces = [NSCharacterSet whitespaceAndNewlineCharacterSet];
+	BOOL left = before.length && ![spaces characterIsMember:[before characterAtIndex:before.length - 1]];
+	BOOL right = after.length && ![spaces characterIsMember:[after characterAtIndex:0]] &&
+		![[NSCharacterSet punctuationCharacterSet] characterIsMember:[after characterAtIndex:0]];
+	NSString *insert = [NSString stringWithFormat:@"%@%@%@", left ? @" " : @"", text, right ? @" " : @""];
+	self.inputField.text = [draft stringByReplacingCharactersInRange:range withString:insert];
+	self.nextSendIsVoice = YES;
+	[self updateActionButtons];
+	[self.inputField becomeFirstResponder];
+	UITextPosition *caret = [self.inputField positionFromPosition:self.inputField.beginningOfDocument
+		offset:range.location + insert.length];
+	if (caret) self.inputField.selectedTextRange = [self.inputField textRangeFromPosition:caret toPosition:caret];
+}
+
 - (void)micTapped {
 	MAVoiceService *voice = [MAVoiceService sharedService];
 
@@ -553,16 +800,16 @@ static const CGFloat kAttachmentBarHeight = 60.0;
 	}
 	if (self.isTranscribing) return;
 
-	[self.inputField resignFirstResponder];
-
 	__weak typeof(self) weakSelf = self;
-
-	if (voice.recording) {
+	if (self.recordTimer) {
+		[self.recordTimer invalidate];
+		self.recordTimer = nil;
+		NSUInteger generation = self.dictationGeneration;
 		self.isTranscribing = YES;
 		[self updateActionButtons];
 		[voice finishRecordingAndTranscribe:^(NSString *text, NSError *error) {
 			__strong typeof(weakSelf) strongSelf = weakSelf;
-			if (!strongSelf) return;
+			if (!strongSelf || generation != strongSelf.dictationGeneration) return;
 
 			strongSelf.isTranscribing = NO;
 			[strongSelf updateActionButtons];
@@ -571,27 +818,57 @@ static const CGFloat kAttachmentBarHeight = 60.0;
 				[strongSelf showAlertWithTitle:MALocalizedString(@"Голос") message:error.localizedDescription];
 				return;
 			}
-			strongSelf.inputField.text = text;
-			[strongSelf updateActionButtons];
-			strongSelf.nextSendIsVoice = YES;
-			[strongSelf sendTapped];
-			strongSelf.nextSendIsVoice = NO; // если sendTapped ушёл в guard — не оставляем флаг висеть
+			[strongSelf insertDictation:text];
 		}];
 		return;
 	}
 
+	if (voice.recording) return;
+	self.dictationGeneration++;
+	self.dictationRange = NSMakeRange(self.inputField.text.length, 0);
+	UITextRange *selection = self.inputField.selectedTextRange;
+	if (self.inputField.isFirstResponder && selection) {
+		NSInteger start = [self.inputField offsetFromPosition:self.inputField.beginningOfDocument toPosition:selection.start];
+		NSInteger length = [self.inputField offsetFromPosition:selection.start toPosition:selection.end];
+		if (start >= 0 && length >= 0) self.dictationRange = NSMakeRange(start, length);
+	}
+	[self.inputField resignFirstResponder];
 	[voice startRecordingWithCompletion:^(NSError *error) {
+		__strong typeof(weakSelf) owner = weakSelf;
+		if (!owner) return;
 		if (error) {
-			[weakSelf showAlertWithTitle:MALocalizedString(@"Голос") message:error.localizedDescription];
+			[owner showAlertWithTitle:MALocalizedString(@"Голос") message:error.localizedDescription];
+			return;
 		}
+		owner.recordTimer = [NSTimer timerWithTimeInterval:0.1 target:owner selector:@selector(updateRecording:) userInfo:nil repeats:YES];
+		[[NSRunLoop mainRunLoop] addTimer:owner.recordTimer forMode:NSRunLoopCommonModes];
+		[owner updateRecording:owner.recordTimer];
+		[owner updateActionButtons];
 	}];
 }
 
 #pragma mark - История (автосохранение и сброс на новый чат)
 
-// Сохраняет/обновляет текущую переписку в MAChatHistoryStore. Сессия
-// создаётся лениво при первом сообщении, а название беседы выводится из
-// первого сообщения пользователя (обрезается до ~40 символов).
+- (void)savedInAnotherPane:(NSNotification *)note {
+	// На iPad одна сессия может быть открыта в основной вкладке и в истории.
+	if (note.object != self.currentSession || self.incognitoConversation || self.isSending) return;
+	NSArray *messages = self.currentSession.messages;
+	NSArray *previous = [self providerMessages];
+	if ([previous isEqualToArray:messages]) return;
+	if (messages.count >= previous.count &&
+	    [[messages subarrayWithRange:NSMakeRange(0, previous.count)] isEqualToArray:previous]) {
+		for (NSUInteger i = previous.count; i < messages.count; ++i)
+			[self.items addObject:[MAChatItem textItemWithMessage:messages[i]]];
+	} else {
+		[self.items removeAllObjects];
+		for (MAMessage *message in messages) [self.items addObject:[MAChatItem textItemWithMessage:message]];
+	}
+	[self updateEmptyState];
+	[self.tableView reloadData];
+	[self scrollToBottomAnimated:NO];
+}
+
+// Создаём сессию при первом сообщении и обновляем заголовок по первой реплике.
 - (void)persistCurrentSession {
 	NSArray *providerMessages = [self providerMessages];
 	if (providerMessages.count == 0) return;
@@ -637,26 +914,28 @@ static const CGFloat kAttachmentBarHeight = 60.0;
 }
 
 - (void)newChatTapped {
+	[self finishReply];
+	[self cancelDictation];
 	[[MAVoiceService sharedService] stopSpeaking];
 	if (self.items.count == 0) return; // уже чистый лист — сбрасывать нечего
 
-	// Системный "curl" — та самая классическая анимация переворота
-	// страницы (как в старых Notes/Reminders). transitionWithView:
-	// сама снимает "снимок" текущего состояния tableView, а внутри
-	// animations-блока мы меняем данные и вызываем reloadData — на
-	// новый (уже пустой) экран нас "переворачивает" анимация.
-	[UIView transitionWithView:self.tableView
-	                   duration:0.6
-	                    options:UIViewAnimationOptionTransitionCurlUp
-	                 animations:^{
+	void (^reset)(void) = ^{
 		self.items = [NSMutableArray array];
 		self.currentSession = nil;
 		self.incognitoConversation = NO; // чистый лист: дальше решает сам переключатель
 		self.pendingImage = nil;
 		[self updateTitleWithActiveProvider]; // заодно обновит пустое состояние
 		[self.tableView reloadData];
+	};
+	if ([MATheme sharedTheme].expressive) {
+		[MAMaterialMotion fade:self.view];
+		reset();
+		[self.view layoutIfNeeded];
+		[MAMaterialMotion pop:self.welcomeMark];
+	} else {
+		[UIView transitionWithView:self.tableView duration:0.6 options:UIViewAnimationOptionTransitionCurlUp
+			animations:reset completion:nil];
 	}
-	                 completion:nil];
 }
 
 // История для LLM собирается только из текстовых элементов ленты — карточки
@@ -682,6 +961,7 @@ static const CGFloat kAttachmentBarHeight = 60.0;
 // к уже не существующему тексту. Текст/фото возвращаются в поле ввода,
 // дальше это обычное новое сообщение: можно поправить и отправить заново.
 - (void)beginEditingMessageAtIndex:(NSInteger)index {
+	[self cancelDictation];
 	if (self.isSending) return; // не мешаем уже идущему запросу
 	if (index < 0 || index >= (NSInteger)self.items.count) return;
 
@@ -693,6 +973,7 @@ static const CGFloat kAttachmentBarHeight = 60.0;
 	[self.items removeObjectsInRange:rangeToRemove];
 
 	self.inputField.text = message.content;
+	self.nextSendIsVoice = NO;
 	self.pendingImage = message.image;
 	[self updateActionButtons];
 
@@ -701,6 +982,11 @@ static const CGFloat kAttachmentBarHeight = 60.0;
 	[self layoutContentViews];
 
 	if (self.items.count == 0) {
+		// В боковой панели строка остаётся доступной до повторной отправки черновика.
+		if (self.openedFromHistory && UI_USER_INTERFACE_IDIOM() == UIUserInterfaceIdiomPad && self.currentSession) {
+			[self.inputField becomeFirstResponder];
+			return;
+		}
 		// Удалили вообще всё — хранить в истории пустую сессию незачем,
 		// убираем её целиком, как будто беседы и не было. В инкогнито историю
 		// не трогаем: сохранённая беседа, открытая из истории, остаётся на месте.
@@ -717,7 +1003,28 @@ static const CGFloat kAttachmentBarHeight = 60.0;
 	[self.inputField becomeFirstResponder];
 }
 
-#pragma mark - Меню "+" (генерация фото и прикрепление своего)
+#pragma mark - Меню "+"
+
+- (void)openCall {
+	if (self.isSending || self.recordTimer || self.isTranscribing) return;
+	[[MAVoiceService sharedService] stopSpeaking];
+	__weak typeof(self) weakSelf = self;
+	MACallViewController *call = [[MACallViewController alloc] initWithHistory:[self providerMessages]
+		onExchange:^(MAMessage *question, MAMessage *answer) {
+			__strong typeof(weakSelf) chat = weakSelf;
+			if (!chat) return;
+			[chat.items addObject:[MAChatItem textItemWithMessage:question]];
+			[chat.items addObject:[MAChatItem textItemWithMessage:answer]];
+			[chat persistCurrentSession];
+			[chat updateEmptyState];
+			[chat.tableView reloadData];
+			[chat scrollToBottomAnimated:NO];
+		}];
+	UINavigationController *nav = [[MACallNavigationController alloc] initWithRootViewController:call];
+	nav.navigationBarHidden = YES;
+	nav.modalPresentationStyle = UIModalPresentationFullScreen;
+	[self presentViewController:nav animated:YES completion:nil];
+}
 
 - (void)plusTapped {
 	[self.inputField resignFirstResponder];
@@ -726,8 +1033,12 @@ static const CGFloat kAttachmentBarHeight = 60.0;
 	NSMutableArray *actions = [NSMutableArray array];
 	__weak typeof(self) weakSelf = self;
 
-	[titles addObject:MALocalizedString(@"Сгенерировать фото")];
-	[actions addObject:[^{ [weakSelf startImageGenerationFromInputField]; } copy]];
+	if (!self.isSending) {
+		[titles addObject:MALocalizedString(@"Голосовой звонок")];
+		[actions addObject:[^{ [weakSelf openCall]; } copy]];
+		[titles addObject:MALocalizedString(@"Сгенерировать фото")];
+		[actions addObject:[^{ [weakSelf startImageGenerationFromInputField]; } copy]];
+	}
 
 	if ([UIImagePickerController isSourceTypeAvailable:UIImagePickerControllerSourceTypeCamera]) {
 		[titles addObject:MALocalizedString(@"Сделать фото")];
@@ -752,7 +1063,7 @@ static const CGFloat kAttachmentBarHeight = 60.0;
 	[[MATheme sharedTheme] styleActionSheet:sheet];
 	NSInteger cancelIndex = [sheet addButtonWithTitle:MALocalizedString(@"Отмена")];
 	sheet.cancelButtonIndex = cancelIndex;
-	[sheet showInView:self.view];
+	MAShowSheet(sheet, self.view, self.plusButton);
 }
 
 - (void)startImageGenerationFromInputField {
@@ -762,6 +1073,7 @@ static const CGFloat kAttachmentBarHeight = 60.0;
 		return;
 	}
 	[self startImageGenerationWithPrompt:prompt];
+	self.nextSendIsVoice = NO;
 }
 
 - (void)presentImagePickerWithSourceType:(UIImagePickerControllerSourceType)sourceType {
@@ -769,21 +1081,22 @@ static const CGFloat kAttachmentBarHeight = 60.0;
 	picker.sourceType = sourceType;
 	picker.delegate = self;
 	picker.allowsEditing = NO;
-	[self presentViewController:picker animated:YES completion:nil];
+	_photoPresenter = [[MAPhotoPresenter alloc] init];
+	[_photoPresenter showPicker:picker inController:self anchor:self.plusButton];
 }
 
 #pragma mark - UIImagePickerControllerDelegate
 
 - (void)imagePickerController:(UIImagePickerController *)picker didFinishPickingMediaWithInfo:(NSDictionary *)info {
 	UIImage *image = info[UIImagePickerControllerOriginalImage];
-	[picker dismissViewControllerAnimated:YES completion:nil];
+	[_photoPresenter closePicker:picker];
 	if (image) {
 		self.pendingImage = image;
 	}
 }
 
 - (void)imagePickerControllerDidCancel:(UIImagePickerController *)picker {
-	[picker dismissViewControllerAnimated:YES completion:nil];
+	[_photoPresenter closePicker:picker];
 }
 
 - (void)startImageGenerationWithPrompt:(NSString *)prompt {
@@ -807,8 +1120,7 @@ static const CGFloat kAttachmentBarHeight = 60.0;
 	self.inputField.text = @"";
 	[self updateActionButtons];
 	[self updateEmptyState];
-	[self.tableView reloadData];
-	[self scrollToBottomAnimated:YES];
+	[self revealLatestItem];
 	[self persistCurrentSession];
 
 	__weak typeof(self) weakSelf = self;
@@ -828,6 +1140,21 @@ static const CGFloat kAttachmentBarHeight = 60.0;
 	}];
 }
 
+- (void)revealLatestItem {
+	_appearingItem = (self.view.window && [MAMaterialMotion enabled]) ? self.items.lastObject : nil;
+	_revealDeadline = CACurrentMediaTime() + .7;
+	[self.tableView reloadData];
+	[self scrollToBottomAnimated:YES];
+}
+
+- (void)tableView:(UITableView *)tableView willDisplayCell:(UITableViewCell *)cell forRowAtIndexPath:(NSIndexPath *)indexPath {
+	[cell.contentView.layer removeAnimationForKey:@"ma.reveal"];
+	if (_appearingItem && self.items[indexPath.row] == _appearingItem) {
+		_appearingItem = nil;
+		if (CACurrentMediaTime() < _revealDeadline) [MAMaterialMotion reveal:cell.contentView offset:18];
+	}
+}
+
 - (void)scrollToBottomAnimated:(BOOL)animated {
 	if (self.items.count == 0) return;
 	NSIndexPath *lastIndexPath = [NSIndexPath indexPathForRow:self.items.count - 1 inSection:0];
@@ -835,12 +1162,7 @@ static const CGFloat kAttachmentBarHeight = 60.0;
 }
 
 - (void)showAlertWithTitle:(NSString *)title message:(NSString *)message {
-	UIAlertView *alert = [[UIAlertView alloc] initWithTitle:title
-	                                                  message:message
-	                                                 delegate:nil
-	                                        cancelButtonTitle:@"OK"
-	                                        otherButtonTitles:nil];
-	[alert show];
+	MAShowMessage(self.view, title, message);
 }
 
 #pragma mark - Провайдер чата (меню в navigation bar)
@@ -849,6 +1171,8 @@ static const CGFloat kAttachmentBarHeight = 60.0;
 	id<MAProvider> provider = [MAProviderRegistry sharedRegistry].activeProvider;
 	NSString *title = provider ? [NSString stringWithFormat:@"MintAI — %@", provider.displayName] : @"MintAI";
 	self.title = [self isIncognitoNow] ? [@"🕶 " stringByAppendingString:title] : title;
+	if (!self.openedFromHistory) self.navigationController.tabBarItem.title = MALocalizedString(@"Чат");
+	if ([MATheme sharedTheme].expressive) [self.navigationController.view setNeedsLayout];
 	[self updateEmptyState];
 }
 
@@ -858,12 +1182,24 @@ static const CGFloat kAttachmentBarHeight = 60.0;
 - (void)updateEmptyState {
 	id<MAProvider> provider = [MAProviderRegistry sharedRegistry].activeProvider;
 	NSString *providerName = provider.displayName;
-	if (providerName.length > 0) {
+	MATheme *theme = [MATheme sharedTheme];
+	self.emptyStateLabel.font = [UIFont systemFontOfSize:16];
+	self.emptyStateLabel.textColor = theme.secondaryTextColor;
+	if (theme.expressive) {
+		NSString *title = MALocalizedString(@"Чем помочь?");
+		NSString *subtitle = providerName.length ? providerName : MALocalizedString(@"Выберите провайдера");
+		if ([self isIncognitoNow]) subtitle = [subtitle stringByAppendingFormat:@"\n%@", MALocalizedString(@"Режим инкогнито: беседа не сохраняется")];
+		NSMutableAttributedString *greeting = [[NSMutableAttributedString alloc] initWithString:title
+			attributes:@{NSFontAttributeName: [UIFont boldSystemFontOfSize:26], NSForegroundColorAttributeName: theme.primaryTextColor}];
+		[greeting appendAttributedString:[[NSAttributedString alloc] initWithString:[@"\n" stringByAppendingString:subtitle]
+			attributes:@{NSFontAttributeName: [UIFont systemFontOfSize:16], NSForegroundColorAttributeName: theme.secondaryTextColor}]];
+		self.emptyStateLabel.attributedText = greeting;
+	} else if (providerName.length > 0) {
 		self.emptyStateLabel.text = [NSString stringWithFormat:MALocalizedString(@"Привет! Я \"%@\"\nНапиши сообщение."), providerName];
 	} else {
-		self.emptyStateLabel.text = MALocalizedString(@"Привет!\nНапиши сообщение.");
+		self.emptyStateLabel.text = MALocalizedString(@"Выберите провайдера");
 	}
-	if ([self isIncognitoNow]) {
+	if (!theme.expressive && [self isIncognitoNow]) {
 		self.emptyStateLabel.text = [self.emptyStateLabel.text stringByAppendingFormat:@"\n\n🕶 %@", MALocalizedString(@"Режим инкогнито: беседа не сохраняется")];
 	}
 	self.emptyStateLabel.hidden = (self.items.count > 0);
@@ -871,22 +1207,10 @@ static const CGFloat kAttachmentBarHeight = 60.0;
 }
 
 - (void)showProviderPicker {
-	MAProviderRegistry *registry = [MAProviderRegistry sharedRegistry];
-
-	UIActionSheet *sheet = [[UIActionSheet alloc] initWithTitle:MALocalizedString(@"Выбери провайдера")
-	                                                     delegate:self
-	                                            cancelButtonTitle:nil
-	                                       destructiveButtonTitle:nil
-	                                            otherButtonTitles:nil];
-	sheet.tag = 200; // отличаем от меню "+"
-	[[MATheme sharedTheme] styleActionSheet:sheet];
-	for (id<MAProvider> provider in registry.providers) {
-		[sheet addButtonWithTitle:provider.displayName];
-	}
-	NSInteger cancelIndex = [sheet addButtonWithTitle:MALocalizedString(@"Отмена")];
-	sheet.cancelButtonIndex = cancelIndex;
-
-	[sheet showInView:self.view];
+	[self.inputField resignFirstResponder];
+	MAProvidersSettingsViewController *picker = [[MAProvidersSettingsViewController alloc] initWithKind:MAProvidersKindChat];
+	picker.quickSelection = YES;
+	[self.navigationController pushViewController:picker animated:YES];
 }
 
 #pragma mark - UIActionSheetDelegate
@@ -901,14 +1225,7 @@ static const CGFloat kAttachmentBarHeight = 60.0;
 			if (action) action();
 		}
 		self.plusMenuActions = nil;
-		return;
 	}
-
-	// Меню выбора провайдера чата.
-	MAProviderRegistry *registry = [MAProviderRegistry sharedRegistry];
-	if (buttonIndex < 0 || buttonIndex >= (NSInteger)registry.providers.count) return;
-	registry.activeProvider = registry.providers[buttonIndex];
-	[self updateTitleWithActiveProvider];
 }
 
 #pragma mark - UITableViewDataSource
@@ -922,7 +1239,7 @@ static const CGFloat kAttachmentBarHeight = 60.0;
 
 	if (item.kind == MAChatItemKindImage) {
 		MAChatImageCell *cell = [tableView dequeueReusableCellWithIdentifier:kImageCellIdentifier forIndexPath:indexPath];
-		[cell configureWithItem:item];
+		[cell configureWithItem:item tableViewWidth:tableView.bounds.size.width];
 		return cell;
 	}
 
@@ -936,7 +1253,7 @@ static const CGFloat kAttachmentBarHeight = 60.0;
 			[weakSelf beginEditingMessageAtIndex:row];
 		};
 	}
-	[cell configureWithMessage:item.message editHandler:editHandler];
+	[cell configureWithMessage:item.message editHandler:editHandler tableViewWidth:tableView.bounds.size.width];
 	return cell;
 }
 

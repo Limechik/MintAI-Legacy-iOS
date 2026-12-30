@@ -21,6 +21,13 @@ extern NSString *const MAThemeDidChangeNotification;
 // YES — тёмная тема. Сохраняется в NSUserDefaults; при смене рассылается
 // MAThemeDidChangeNotification. По умолчанию светлая.
 @property (nonatomic, assign, getter=isDark) BOOL dark;
+// Стиль и яркость независимы. По умолчанию сохраняется классический вид.
+@property (nonatomic, assign, getter=isExpressive) BOOL expressive;
+@property (nonatomic, readonly) UIColor *onAccentColor;
+@property (nonatomic, readonly) UIColor *primaryContainerColor;
+@property (nonatomic, readonly) UIColor *onPrimaryContainerColor;
+@property (nonatomic, readonly) UIColor *tertiaryContainerColor;
+@property (nonatomic, readonly) UIColor *onTertiaryContainerColor;
 
 #pragma mark - Цвета
 
@@ -46,6 +53,7 @@ extern NSString *const MAThemeDidChangeNotification;
 @property (nonatomic, readonly) UIColor *thumbnailPlaceholderColor;
 
 @property (nonatomic, readonly) UIKeyboardAppearance keyboardAppearance;
++ (UIStatusBarStyle)statusBarStyleForDarkBackground:(BOOL)dark;
 
 #pragma mark - Помощники
 
@@ -55,6 +63,7 @@ extern NSString *const MAThemeDidChangeNotification;
 
 // UIAppearance для баров, которые будут созданы позже (например, окно выбора фото).
 - (void)applyAppearanceProxies;
+- (void)applyToSearchBar:(UISearchBar *)bar;
 
 // Перекрашивает уже созданные таб-бар и navigation bar'ы (UIAppearance на них не действует).
 - (void)applyToTabBarController:(UITabBarController *)tabBarController;

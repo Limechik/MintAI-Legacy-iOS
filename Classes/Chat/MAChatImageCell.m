@@ -1,10 +1,12 @@
 #import "MAChatImageCell.h"
+#import "MAMaterialDialog.h"
+#import "MAAdaptiveLayout.h"
 #import "MALocalization.h"
 #import "MAChatItem.h"
 #import "MAPhotoBubbleView.h"
+#import "MATheme.h"
 #import <QuartzCore/QuartzCore.h>
 
-static const CGFloat kImageBoxSize = 200.0;
 static const CGFloat kBubbleMarginOuter = 8.0;
 static const CGFloat kBubblePadding = 10.0;
 static const CGFloat kErrorBubbleHeight = 60.0;
@@ -60,14 +62,19 @@ static const CGFloat kErrorBubbleHeight = 60.0;
 	if (item.errorMessage.length > 0) {
 		return kErrorBubbleHeight + (2 * kBubbleMarginOuter);
 	}
-	return kImageBoxSize + (2 * kBubbleMarginOuter);
+	return MAImageSide(width) + (2 * kBubbleMarginOuter);
 }
 
-- (void)configureWithItem:(MAChatItem *)item {
+- (void)configureWithItem:(MAChatItem *)item tableViewWidth:(CGFloat)cellWidth {
 	BOOL hasError = (item.errorMessage.length > 0);
 	BOOL hasImage = (item.image != nil);
 
 	self.photoBubble.hidden = !hasImage;
+	MATheme *theme = [MATheme sharedTheme];
+	self.bubbleView.backgroundColor = theme.expressive ? theme.cellBackgroundColor : [UIColor colorWithWhite:0.9 alpha:1];
+	self.errorLabel.textColor = theme.expressive && theme.dark ? [UIColor colorWithRed:1 green:0.72 blue:0.7 alpha:1]
+		: [UIColor colorWithRed:0.7 green:0.1 blue:0.1 alpha:1];
+	[self.photoBubble setNeedsLayout];
 	self.photoBubble.image = hasImage ? item.image : nil;
 	self.bubbleView.hidden = hasImage; // серый пузырь — только пока нет картинки
 	self.errorLabel.hidden = !hasError;
@@ -79,19 +86,15 @@ static const CGFloat kErrorBubbleHeight = 60.0;
 		[self.spinner stopAnimating];
 	}
 
-	CGFloat cellWidth = CGRectGetWidth(self.contentView.bounds);
-	if (cellWidth <= 0) {
-		cellWidth = [UIScreen mainScreen].bounds.size.width;
-	}
-
-	CGFloat bubbleWidth = hasError ? MIN(260.0, cellWidth - (2 * kBubbleMarginOuter) - 20.0) : kImageBoxSize;
-	CGFloat bubbleHeight = hasError ? kErrorBubbleHeight : kImageBoxSize;
+	CGFloat side = MAImageSide(cellWidth);
+	CGFloat bubbleWidth = hasError ? MIN(420.0, cellWidth - (2 * kBubbleMarginOuter) - 20.0) : side;
+	CGFloat bubbleHeight = hasError ? kErrorBubbleHeight : side;
 
 	// Пузырь всегда слева — это "ответ" приложения на просьбу пользователя,
 	// как и текст ассистента в MAChatMessageCell.
 	self.bubbleView.frame = CGRectMake(kBubbleMarginOuter, kBubbleMarginOuter, bubbleWidth, bubbleHeight);
 	self.photoBubble.frame = CGRectMake(kBubbleMarginOuter, kBubbleMarginOuter,
-	                                     kImageBoxSize + [MAPhotoBubbleView tailWidth], kImageBoxSize);
+	                                     side + [MAPhotoBubbleView tailWidth], side);
 	self.spinner.center = CGPointMake(bubbleWidth / 2.0, bubbleHeight / 2.0);
 	self.errorLabel.frame = CGRectMake(kBubblePadding, kBubblePadding,
 	                                    bubbleWidth - (2 * kBubblePadding), bubbleHeight - (2 * kBubblePadding));
@@ -110,12 +113,7 @@ static const CGFloat kErrorBubbleHeight = 60.0;
 - (void)image:(UIImage *)image didFinishSavingWithError:(NSError *)error contextInfo:(void *)contextInfo {
 	NSString *title = error ? MALocalizedString(@"Ошибка") : MALocalizedString(@"Готово");
 	NSString *message = error ? error.localizedDescription : MALocalizedString(@"Изображение сохранено в галерею.");
-	UIAlertView *alert = [[UIAlertView alloc] initWithTitle:title
-	                                                  message:message
-	                                                 delegate:nil
-	                                        cancelButtonTitle:@"OK"
-	                                        otherButtonTitles:nil];
-	[alert show];
+	MAShowMessage(self, title, message);
 }
 
 @end

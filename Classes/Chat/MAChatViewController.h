@@ -4,7 +4,7 @@
 
 // Основной экран: история диалога, поле ввода снизу и кнопка в navigation bar
 // для быстрого переключения активного провайдера (DeepSeek/OpenAI/Claude/
-// OpenRouter/Mistral/Gemini/OpenCode Zen/Custom) без похода в Settings.
+// OpenRouter/Mistral/Gemini/Custom) без похода в Settings.
 //
 // Переписка автоматически сохраняется в MAChatHistoryStore по мере
 // появления новых сообщений (см. Classes/History) — отдельной кнопки
@@ -18,5 +18,8 @@
 // Открыть уже сохранённую беседу из истории — экран сразу показывает её
 // сообщения, а дальнейшая переписка дописывается в ту же сессию.
 - (instancetype)initWithSession:(MAChatSession *)session;
+
+// Сохранить незавершённый запрос или черновик при переключении в боковом списке.
+- (BOOL)hasPendingConversation;
 
 @end

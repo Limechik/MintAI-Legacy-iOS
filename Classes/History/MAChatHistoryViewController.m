@@ -5,10 +5,23 @@
 #import "MAChatSession.h"
 #import "MAMessage.h"
 #import "MAChatViewController.h"
+#import "MAWindowLayout.h"
+
+@interface MAHistorySplitController : UIViewController
+@property (nonatomic, strong) MAChatHistoryViewController *list;
+@property (nonatomic, strong) MAChatViewController *detail;
+@property (nonatomic, strong) UILabel *hint;
+@property (nonatomic, strong) UIView *divider;
+@property (nonatomic, strong) NSMutableDictionary *unfinished;
+@property (nonatomic, strong) MAChatSession *selected;
+- (void)openSession:(MAChatSession *)session;
+- (void)forgetSession:(MAChatSession *)session;
+@end
 
 static NSString *const kHistoryCellIdentifier = @"HistoryCell";
 
 @interface MAChatHistoryViewController () <UISearchBarDelegate>
+@property (nonatomic, weak) MAHistorySplitController *splitHost;
 @property (nonatomic, strong) NSArray *allSessions; // MAChatSession*, снимок из MAChatHistoryStore
 @property (nonatomic, strong) NSArray *sessions;    // MAChatSession*, то, что сейчас показано в таблице (с учётом поиска)
 @property (nonatomic, strong) NSMutableDictionary *snippets; // sessionID -> фрагмент сообщения с найденным словом
@@ -19,6 +32,11 @@ static NSString *const kHistoryCellIdentifier = @"HistoryCell";
 @end
 
 @implementation MAChatHistoryViewController
+
++ (UIViewController *)historyTab {
+	if (UI_USER_INTERFACE_IDIOM() == UIUserInterfaceIdiomPad) return [[MAHistorySplitController alloc] init];
+	return [[self alloc] init];
+}
 
 - (instancetype)init {
 	self = [super initWithStyle:UITableViewStylePlain];
@@ -46,13 +64,14 @@ static NSString *const kHistoryCellIdentifier = @"HistoryCell";
 	[self.view addSubview:self.emptyLabel];
 
 	self.snippets = [NSMutableDictionary dictionary];
-	self.searchBar = [[UISearchBar alloc] initWithFrame:CGRectMake(0, 0, 320, 44)];
+	self.searchBar = [[UISearchBar alloc] initWithFrame:CGRectMake(0, 0, self.tableView.bounds.size.width, 44)];
+	self.searchBar.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+	if (self.splitHost) self.tableView.rowHeight = 62;
 	self.searchBar.delegate = self;
 	self.searchBar.placeholder = MALocalizedString(@"Поиск по истории");
 	self.searchBar.autocapitalizationType = UITextAutocapitalizationTypeNone;
 	self.searchBar.autocorrectionType = UITextAutocorrectionTypeNo;
 	[self applySearchBarTheme];
-	self.tableView.tableHeaderView = self.searchBar;
 
 	[[NSNotificationCenter defaultCenter] addObserver:self
 	                                          selector:@selector(languageDidChange:)
@@ -74,8 +93,8 @@ static NSString *const kHistoryCellIdentifier = @"HistoryCell";
 
 - (void)applySearchBarTheme {
 	MATheme *theme = [MATheme sharedTheme];
-	self.searchBar.barStyle = theme.dark ? UIBarStyleBlack : UIBarStyleDefault;
-	self.searchBar.tintColor = theme.navigationBarTintColor;
+	[self installSearchHeader:self.searchBar];
+	if (theme.expressive) return;
 	// До iOS 7 у UISearchBar нет keyboardAppearance — выставляем его внутреннему текстовому полю.
 	for (UIView *subview in self.searchBar.subviews) {
 		if ([subview isKindOfClass:[UITextField class]]) {
@@ -96,18 +115,18 @@ static NSString *const kHistoryCellIdentifier = @"HistoryCell";
 	// Как в системных приложениях: при первом показе строка поиска спрятана под навбаром,
 	// достаточно потянуть список вниз. Прячем, только если список длиннее экрана,
 	// иначе его не на что прокручивать.
-	if (!self.didHideSearchBar) {
+	if (!self.splitHost && !self.didHideSearchBar) {
 		self.didHideSearchBar = YES;
 		if (self.searchBar.text.length == 0 &&
 		    self.tableView.contentSize.height > self.tableView.bounds.size.height) {
-			self.tableView.contentOffset = CGPointMake(0, self.searchBar.bounds.size.height);
+		self.tableView.contentOffset = CGPointMake(0, self.tableView.tableHeaderView.bounds.size.height);
 		}
 	}
 }
 
 - (void)viewWillDisappear:(BOOL)animated {
 	[super viewWillDisappear:animated];
-	[self.searchBar resignFirstResponder];
+	[self.tableView.tableHeaderView endEditing:YES];
 }
 
 #pragma mark - Поиск
@@ -209,7 +228,7 @@ static NSStringCompareOptions const kSearchOptions = NSCaseInsensitiveSearch | N
 }
 
 - (void)scrollViewWillBeginDragging:(UIScrollView *)scrollView {
-	[self.searchBar resignFirstResponder]; // клавиатура убирается началом прокрутки, как в чате
+	[self.tableView.tableHeaderView endEditing:YES]; // клавиатура убирается началом прокрутки, как в чате
 }
 
 - (void)viewDidLayoutSubviews {
@@ -248,7 +267,8 @@ static NSStringCompareOptions const kSearchOptions = NSCaseInsensitiveSearch | N
 	NSString *date = [self.dateFormatter stringFromDate:session.updatedAt];
 	NSString *preview = self.snippets[session.sessionID] ?: [session lastMessagePreview];
 	cell.detailTextLabel.text = [NSString stringWithFormat:@"%@ — %@", date, preview];
-	cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+	BOOL current = [session.sessionID isEqualToString:self.splitHost.selected.sessionID];
+	cell.accessoryType = current ? UITableViewCellAccessoryCheckmark : UITableViewCellAccessoryDisclosureIndicator;
 
 	return cell;
 }
@@ -261,6 +281,7 @@ static NSStringCompareOptions const kSearchOptions = NSCaseInsensitiveSearch | N
 	if (editingStyle != UITableViewCellEditingStyleDelete) return;
 
 	MAChatSession *session = self.sessions[indexPath.row];
+	[self.splitHost forgetSession:session];
 	[[MAChatHistoryStore sharedStore] deleteSession:session];
 
 	NSMutableArray *mutableAll = [self.allSessions mutableCopy];
@@ -279,10 +300,135 @@ static NSStringCompareOptions const kSearchOptions = NSCaseInsensitiveSearch | N
 
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
 	[tableView deselectRowAtIndexPath:indexPath animated:YES];
-	[self.searchBar resignFirstResponder];
+	[self.tableView.tableHeaderView endEditing:YES];
 	MAChatSession *session = self.sessions[indexPath.row];
+	if (self.splitHost) {
+		[self.splitHost openSession:session];
+		return;
+	}
 	MAChatViewController *chatVC = [[MAChatViewController alloc] initWithSession:session];
 	[self.navigationController pushViewController:chatVC animated:YES];
+}
+
+@end
+
+// Один и тот же контроллер беседы остаётся на экране при повороте и изменении ширины.
+@implementation MAHistorySplitController
+
+- (void)viewDidLoad {
+	[super viewDidLoad];
+	self.unfinished = [NSMutableDictionary dictionary];
+	self.list = [[MAChatHistoryViewController alloc] init];
+	self.list.splitHost = self;
+	[self addChildViewController:self.list];
+	[self.view addSubview:self.list.view];
+	[self.list didMoveToParentViewController:self];
+	self.divider = [[UIView alloc] init];
+	[self.view addSubview:self.divider];
+	self.hint = [[UILabel alloc] init];
+	self.hint.numberOfLines = 0;
+	self.hint.textAlignment = NSTextAlignmentCenter;
+	self.hint.backgroundColor = [UIColor clearColor];
+	self.hint.font = [UIFont systemFontOfSize:20];
+	[self.view addSubview:self.hint];
+
+	NSNotificationCenter *events = [NSNotificationCenter defaultCenter];
+	for (NSString *name in @[MAThemeDidChangeNotification, MALanguageDidChangeNotification]) {
+		[events addObserver:self selector:@selector(refreshChrome:) name:name object:nil];
+	}
+	[events addObserver:self selector:@selector(sessionSaved:) name:MAChatSessionSavedNotification object:nil];
+	[self refreshChrome:nil];
+}
+
+- (void)dealloc {
+	[[NSNotificationCenter defaultCenter] removeObserver:self];
+}
+
+- (void)viewWillAppear:(BOOL)animated {
+	[super viewWillAppear:animated];
+	[self refreshChrome:nil];
+}
+
+- (void)refreshChrome:(NSNotification *)note {
+	MATheme *theme = [MATheme sharedTheme];
+	self.view.backgroundColor = theme.backgroundColor;
+	self.divider.backgroundColor = theme.separatorColor;
+	self.hint.textColor = theme.secondaryTextColor;
+	self.hint.text = MALocalizedString(@"Выберите беседу слева");
+	self.navigationItem.title = self.selected ? [self.selected displayTitle] : MALocalizedString(@"История чатов");
+	self.navigationItem.rightBarButtonItem = self.detail.navigationItem.rightBarButtonItem;
+	self.navigationItem.leftBarButtonItem = self.detail ? [[UIBarButtonItem alloc]
+		initWithTitle:MALocalizedString(@"История") style:UIBarButtonItemStylePlain target:self action:@selector(closeConversation)] : nil;
+	if (theme.expressive) [self.navigationController.view setNeedsLayout];
+	[self.view setNeedsLayout];
+}
+
+- (void)viewDidLayoutSubviews {
+	[super viewDidLayoutSubviews];
+	CGRect area = MAUsableBounds(self.view);
+	CGFloat column = MAHistoryWidth(area.size.width);
+	BOOL split = column > 0;
+	CGFloat line = split ? 1.0 / [UIScreen mainScreen].scale : 0;
+	BOOL hideList = !split && self.detail != nil;
+	if (hideList && !self.list.view.hidden) [self.list.view endEditing:YES];
+	self.list.view.hidden = hideList;
+	self.list.view.frame = CGRectMake(area.origin.x, area.origin.y, split ? column : area.size.width, area.size.height);
+	self.divider.frame = CGRectMake(area.origin.x + column, area.origin.y, line, area.size.height);
+	CGRect pane = CGRectMake(area.origin.x + column + line, area.origin.y, MAX(0, area.size.width - column - line), area.size.height);
+	self.hint.hidden = !split || self.detail != nil;
+	self.hint.frame = CGRectInset(pane, 16, 0);
+	self.detail.view.frame = pane;
+}
+
+- (void)sessionSaved:(NSNotification *)note {
+	MAChatSession *session = note.object;
+	if (![self.unfinished[session.sessionID] hasPendingConversation]) [self.unfinished removeObjectForKey:session.sessionID];
+	self.list.allSessions = [MAChatHistoryStore sharedStore].sessions;
+	[self.list applyFilter];
+	if (self.selected == session) {
+		self.navigationItem.title = [session displayTitle];
+		if ([MATheme sharedTheme].expressive) [self.navigationController.view setNeedsLayout];
+	}
+}
+
+- (void)detachDetail {
+	if (!self.detail) return;
+	[self.detail.view endEditing:YES];
+	[self.detail willMoveToParentViewController:nil];
+	[self.detail.view removeFromSuperview];
+	[self.detail removeFromParentViewController];
+	self.detail = nil;
+	self.selected = nil;
+}
+
+- (void)forgetSession:(MAChatSession *)session {
+	[self.unfinished removeObjectForKey:session.sessionID];
+	if (self.selected == session) {
+		[self detachDetail];
+		[self refreshChrome:nil];
+	}
+}
+
+- (void)closeConversation {
+	[self openSession:nil];
+}
+
+- (void)openSession:(MAChatSession *)session {
+	if (self.selected == session) return;
+	if ([self.detail hasPendingConversation]) self.unfinished[self.selected.sessionID] = self.detail;
+	[self detachDetail];
+	if (session) {
+		self.selected = session;
+		self.detail = self.unfinished[session.sessionID] ?: [[MAChatViewController alloc] initWithSession:session];
+		[self.unfinished removeObjectForKey:session.sessionID];
+		[self addChildViewController:self.detail];
+		[self.view addSubview:self.detail.view];
+		[self.view setNeedsLayout];
+		[self.view layoutIfNeeded];
+		[self.detail didMoveToParentViewController:self];
+	}
+	[self refreshChrome:nil];
+	[self.list.tableView reloadData];
 }
 
 @end

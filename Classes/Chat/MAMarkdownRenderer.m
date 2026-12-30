@@ -1,596 +1,420 @@
-#import "MAMarkdownRenderer.h"
+#import "MAMarkdownInternal.h"
+#import "MATheme.h"
+#import "MALocalization.h"
+#include "entity.h"
 
-// Временная метка на диапазонах инлайн-кода — последующие проходы
-// (bold/italic/strikethrough/ссылки) должны их пропускать, иначе, например,
-// "**" внутри `code**span**` было бы (неверно) превращено в жирный текст.
-// Снимается перед тем, как готовая строка отдаётся наружу.
-static NSString *const kMALockedAttributeName = @"MAMarkdownLocked";
-
-typedef NS_OPTIONS(NSInteger, MAMarkdownFontStyle) {
-	MAMarkdownFontStyleNone   = 0,
-	MAMarkdownFontStyleBold   = 1 << 0,
-	MAMarkdownFontStyleItalic = 1 << 1,
-};
-
-typedef NS_ENUM(NSInteger, MABlockType) {
-	MABlockTypeParagraph,
-	MABlockTypeHeader,
-	MABlockTypeCode,
-	MABlockTypeQuote,
-	MABlockTypeUnorderedList,
-	MABlockTypeOrderedList,
-	MABlockTypeRule,
-};
-
-@interface MAMarkdownBlock : NSObject
-@property (nonatomic, assign) MABlockType type;
-@property (nonatomic, assign) NSInteger headerLevel;   // только для Header (1…6)
-@property (nonatomic, copy) NSString *text;            // Paragraph/Header/Code/Quote
-@property (nonatomic, strong) NSArray *listItems;      // только для списков
+@implementation MAMDBlock
+- (instancetype)init {
+	self = [super init];
+	if (self) _cells = [NSMutableArray array];
+	return self;
+}
 @end
 
-@implementation MAMarkdownBlock
+static NSString *MAUTF8(const char *text, MD_SIZE size) {
+	if (!size || !text) return @"";
+	return [[NSString alloc] initWithBytes:text length:size encoding:NSUTF8StringEncoding] ?: @"\uFFFD";
+}
+
+static NSString *MAEntity(const char *text, MD_SIZE length) {
+	unsigned scalars[2] = {0, 0};
+	if (length >= 4 && text[1] == '#') {
+		BOOL hex = text[2] == 'x' || text[2] == 'X';
+		for (unsigned i = hex ? 3 : 2; i < length-1; i++) {
+			unsigned c = text[i];
+			scalars[0] = scalars[0] * (hex ? 16 : 10) + (c <= '9' ? c-'0' : (c | 32)-'a'+10);
+			if (scalars[0] > 0x10FFFF) break;
+		}
+	} else {
+		const ENTITY *e = entity_lookup(text, length);
+		if (!e) return MAUTF8(text, length);
+		scalars[0] = e->codepoints[0];
+		scalars[1] = e->codepoints[1];
+	}
+	unichar out[4];
+	unsigned n = 0;
+	for (unsigned i = 0; i < 2; ++i) {
+		unsigned c = scalars[i];
+		if (i && !c) break;
+		if (!c || c > 0x10FFFF || (c >= 0xD800 && c <= 0xDFFF)) c = 0xFFFD;
+		if (c <= 0xFFFF) out[n++] = c;
+		else {
+			c -= 0x10000;
+			out[n++] = 0xD800 + (c >> 10);
+			out[n++] = 0xDC00 + (c & 1023);
+		}
+	}
+	return [NSString stringWithCharacters:out length:n];
+}
+
+static NSString *MAAttribute(MD_ATTRIBUTE a) {
+	if (!a.size) return @"";
+	if (!a.substr_types) return MAUTF8(a.text, a.size);
+	NSMutableString *s = [NSMutableString string];
+	for (unsigned i = 0; a.substr_offsets[i] < a.size; ++i) {
+		MD_OFFSET offset = a.substr_offsets[i];
+		MD_SIZE length = a.substr_offsets[i+1] - offset;
+		[s appendString:a.substr_types[i] == MD_TEXT_ENTITY ? MAEntity(a.text+offset, length)
+			: MAUTF8(a.text+offset, length)];
+	}
+	return s;
+}
+
+// Remote resources are never fetched while measuring or displaying a conversation.
+static NSURL *MAExternalURL(NSString *string) {
+	if (!string.length || string.length > 8192 ||
+		[string rangeOfCharacterFromSet:[NSCharacterSet controlCharacterSet]].location != NSNotFound) return nil;
+	NSURL *url = [NSURL URLWithString:string];
+	if (!url) url = [NSURL URLWithString:[string stringByAddingPercentEscapesUsingEncoding:NSUTF8StringEncoding]];
+	NSString *scheme = url.scheme.lowercaseString;
+	if ([scheme isEqualToString:@"mailto"] && url.resourceSpecifier.length) return url;
+	if (![scheme isEqualToString:@"https"] && ![scheme isEqualToString:@"http"]) return nil;
+	return url.host.length && !url.user && !url.password ? url : nil;
+}
+
+@interface MAMDBuilder : NSObject {
+	MAMarkdownRenderer *_document;
+	MAMDBlock *_block;
+	MAMDText *_text;
+	NSMutableArray *_lists, *_links;
+	NSMutableDictionary *_fonts;
+	NSString *_marker;
+	NSUInteger _quotes, _bold, _italic, _strike, _mono, _images;
+	NSUInteger _linkStart;
+	BOOL _headerCell;
+}
+- (instancetype)initWithDocument:(MAMarkdownRenderer *)document;
+- (void)enter:(MD_BLOCKTYPE)type detail:(void *)detail;
+- (void)leave:(MD_BLOCKTYPE)type;
+- (void)span:(MD_SPANTYPE)type opening:(BOOL)opening detail:(void *)detail;
+- (void)append:(NSString *)value;
 @end
 
-@implementation MAMarkdownRenderer
-
-#pragma mark - Публичный вход
-
-+ (NSAttributedString *)attributedStringFromMarkdown:(NSString *)markdown
-                                             baseFont:(UIFont *)baseFont
-                                            textColor:(UIColor *)textColor {
-	if (markdown.length == 0) {
-		return [[NSAttributedString alloc] init];
+@implementation MAMDBuilder
+- (instancetype)initWithDocument:(MAMarkdownRenderer *)document {
+	self = [super init];
+	if (self) {
+		_document = document;
+		_lists = [NSMutableArray array];
+		_links = [NSMutableArray array];
+		_fonts = [NSMutableDictionary dictionary];
 	}
-
-	NSArray *blocks = [self blocksFromMarkdown:markdown];
-	NSMutableAttributedString *result = [[NSMutableAttributedString alloc] init];
-
-	for (MAMarkdownBlock *block in blocks) {
-		NSAttributedString *rendered = [self attributedStringForBlock:block baseFont:baseFont textColor:textColor];
-		if (rendered.length == 0) continue;
-
-		if (result.length > 0) {
-			// Пустая строка между блоками — визуальный отступ между
-			// абзацем/заголовком/списком/цитатой/кодом.
-			[result appendAttributedString:[[NSAttributedString alloc] initWithString:@"\n\n"
-			                                                              attributes:@{NSFontAttributeName: baseFont}]];
-		}
-		[result appendAttributedString:rendered];
-	}
-
-	[result removeAttribute:kMALockedAttributeName range:NSMakeRange(0, result.length)];
-	return result;
+	return self;
 }
 
-#pragma mark - Разбор на блоки
+- (void)start:(MD_BLOCKTYPE)type {
+	_block = [[MAMDBlock alloc] init];
+	_block.type = type;
+	_block.quotes = _quotes;
+	_block.depth = _lists.count;
+	_block.marker = _marker;
+	_marker = nil;
+	[_document.blocks addObject:_block];
+	_text = nil;
+	if (type != MD_BLOCK_TABLE && type != MD_BLOCK_HR) {
+		_text = [[MAMDText alloc] init];
+		[_block.cells addObject:_text];
+	}
+}
 
-+ (NSArray *)blocksFromMarkdown:(NSString *)markdown {
-	NSArray *lines = [markdown componentsSeparatedByString:@"\n"];
-	NSMutableArray *blocks = [NSMutableArray array];
+- (void)finish {
+	if (_block.type == MD_BLOCK_CODE && [_text.value.string hasSuffix:@"\n"])
+		[_text.value deleteCharactersInRange:NSMakeRange(_text.value.length-1, 1)];
+	_text = nil;
+	_block = nil;
+}
 
-	NSInteger count = (NSInteger)lines.count;
-	NSInteger i = 0;
-
-	while (i < count) {
-		NSString *line = lines[i];
-
-		if ([self isBlankLine:line]) {
-			i++;
-			continue;
+- (void)enter:(MD_BLOCKTYPE)type detail:(void *)detail {
+	switch (type) {
+		case MD_BLOCK_QUOTE: [self finish]; ++_quotes; break;
+		case MD_BLOCK_UL:
+		case MD_BLOCK_OL: {
+			if (_marker) [self start:MD_BLOCK_P];
+			[self finish];
+			[_lists addObject:type == MD_BLOCK_UL ? [NSNull null] : @(((MD_BLOCK_OL_DETAIL *)detail)->start)];
+			break;
 		}
-
-		// ```[язык]\n…\n``` — блок кода. Если модель не закрыла тройную
-		// кавычку (обрыв стрима), забираем всё до конца текста.
-		if ([self isCodeFenceLine:line]) {
-			i++;
-			NSMutableArray *codeLines = [NSMutableArray array];
-			while (i < count && ![self isCodeFenceLine:lines[i]]) {
-				[codeLines addObject:lines[i]];
-				i++;
+		case MD_BLOCK_LI: {
+			[self finish];
+			MD_BLOCK_LI_DETAIL *item = detail;
+			id number = _lists.lastObject;
+			if (number == [NSNull null]) _marker = _lists.count % 2 ? @"•" : @"◦";
+			else {
+				_marker = [NSString stringWithFormat:@"%@.", number];
+				_lists[_lists.count-1] = @([number unsignedLongLongValue]+1);
 			}
-			if (i < count) i++; // закрывающая ```
-
-			MAMarkdownBlock *block = [[MAMarkdownBlock alloc] init];
-			block.type = MABlockTypeCode;
-			block.text = [codeLines componentsJoinedByString:@"\n"];
-			[blocks addObject:block];
-			continue;
+			if (item->is_task) _marker = item->task_mark == ' ' ? @"☐" : @"☑";
+			break;
 		}
-
-		NSInteger headerLevel = [self headerLevelForLine:line];
-		if (headerLevel > 0) {
-			MAMarkdownBlock *block = [[MAMarkdownBlock alloc] init];
-			block.type = MABlockTypeHeader;
-			block.headerLevel = headerLevel;
-			block.text = [self headerTextForLine:line level:headerLevel];
-			[blocks addObject:block];
-			i++;
-			continue;
-		}
-
-		if ([self isHorizontalRuleLine:line]) {
-			MAMarkdownBlock *block = [[MAMarkdownBlock alloc] init];
-			block.type = MABlockTypeRule;
-			[blocks addObject:block];
-			i++;
-			continue;
-		}
-
-		if ([self isQuoteLine:line]) {
-			NSMutableArray *quoteLines = [NSMutableArray array];
-			while (i < count && [self isQuoteLine:lines[i]]) {
-				[quoteLines addObject:[self quoteTextForLine:lines[i]]];
-				i++;
-			}
-			MAMarkdownBlock *block = [[MAMarkdownBlock alloc] init];
-			block.type = MABlockTypeQuote;
-			block.text = [quoteLines componentsJoinedByString:@"\n"];
-			[blocks addObject:block];
-			continue;
-		}
-
-		if ([self isUnorderedListLine:line]) {
-			NSMutableArray *items = [NSMutableArray array];
-			while (i < count && [self isUnorderedListLine:lines[i]]) {
-				[items addObject:[self unorderedListItemTextForLine:lines[i]]];
-				i++;
-			}
-			MAMarkdownBlock *block = [[MAMarkdownBlock alloc] init];
-			block.type = MABlockTypeUnorderedList;
-			block.listItems = items;
-			[blocks addObject:block];
-			continue;
-		}
-
-		if ([self isOrderedListLine:line]) {
-			NSMutableArray *items = [NSMutableArray array];
-			while (i < count && [self isOrderedListLine:lines[i]]) {
-				[items addObject:[self orderedListItemTextForLine:lines[i]]];
-				i++;
-			}
-			MAMarkdownBlock *block = [[MAMarkdownBlock alloc] init];
-			block.type = MABlockTypeOrderedList;
-			block.listItems = items;
-			[blocks addObject:block];
-			continue;
-		}
-
-		// Обычный абзац: склеиваем подряд идущие "простые" строки в один
-		// блок, перенос строки внутри абзаца остаётся как есть.
-		NSMutableArray *paragraphLines = [NSMutableArray array];
-		while (i < count &&
-		       ![self isBlankLine:lines[i]] &&
-		       ![self isCodeFenceLine:lines[i]] &&
-		       [self headerLevelForLine:lines[i]] == 0 &&
-		       ![self isHorizontalRuleLine:lines[i]] &&
-		       ![self isQuoteLine:lines[i]] &&
-		       ![self isUnorderedListLine:lines[i]] &&
-		       ![self isOrderedListLine:lines[i]]) {
-			[paragraphLines addObject:lines[i]];
-			i++;
-		}
-		MAMarkdownBlock *block = [[MAMarkdownBlock alloc] init];
-		block.type = MABlockTypeParagraph;
-		block.text = [paragraphLines componentsJoinedByString:@"\n"];
-		[blocks addObject:block];
-	}
-
-	return blocks;
-}
-
-#pragma mark - Определение типа строки
-
-+ (BOOL)isBlankLine:(NSString *)line {
-	return [line stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]].length == 0;
-}
-
-+ (BOOL)isCodeFenceLine:(NSString *)line {
-	NSString *trimmed = [line stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
-	return [trimmed hasPrefix:@"```"];
-}
-
-+ (BOOL)isDigitChar:(unichar)c {
-	return (c >= '0' && c <= '9');
-}
-
-+ (NSInteger)headerLevelForLine:(NSString *)line {
-	NSString *trimmed = [line stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
-	NSUInteger length = trimmed.length;
-	NSUInteger level = 0;
-	while (level < length && [trimmed characterAtIndex:level] == '#') {
-		level++;
-	}
-	if (level == 0 || level > 6) return 0;
-	// После решёток обязателен пробел — иначе это не заголовок (например, хэштег).
-	if (level >= length || [trimmed characterAtIndex:level] != ' ') return 0;
-	return (NSInteger)level;
-}
-
-+ (NSString *)headerTextForLine:(NSString *)line level:(NSInteger)level {
-	NSString *trimmed = [line stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
-	NSString *rest = [trimmed substringFromIndex:(NSUInteger)(level + 1)];
-	return [rest stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
-}
-
-+ (BOOL)isHorizontalRuleLine:(NSString *)line {
-	NSString *trimmed = [line stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
-	if (trimmed.length < 3) return NO;
-	unichar first = [trimmed characterAtIndex:0];
-	if (first != '-' && first != '*' && first != '_') return NO;
-	for (NSUInteger idx = 0; idx < trimmed.length; idx++) {
-		if ([trimmed characterAtIndex:idx] != first) return NO;
-	}
-	return YES;
-}
-
-+ (BOOL)isQuoteLine:(NSString *)line {
-	NSString *trimmed = [line stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
-	return [trimmed hasPrefix:@">"];
-}
-
-+ (NSString *)quoteTextForLine:(NSString *)line {
-	NSString *trimmed = [line stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
-	trimmed = [trimmed substringFromIndex:1];
-	if ([trimmed hasPrefix:@" "]) trimmed = [trimmed substringFromIndex:1];
-	return trimmed;
-}
-
-+ (BOOL)isUnorderedListLine:(NSString *)line {
-	NSString *trimmed = [line stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
-	if (trimmed.length < 2) return NO;
-	unichar first = [trimmed characterAtIndex:0];
-	if (first != '-' && first != '*' && first != '+') return NO;
-	return [trimmed characterAtIndex:1] == ' ';
-}
-
-+ (NSString *)unorderedListItemTextForLine:(NSString *)line {
-	NSString *trimmed = [line stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
-	return [[trimmed substringFromIndex:2] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
-}
-
-+ (BOOL)isOrderedListLine:(NSString *)line {
-	NSString *trimmed = [line stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
-	NSUInteger length = trimmed.length;
-	NSUInteger idx = 0;
-	while (idx < length && [self isDigitChar:[trimmed characterAtIndex:idx]]) idx++;
-	if (idx == 0 || idx >= length) return NO;
-	if ([trimmed characterAtIndex:idx] != '.') return NO;
-	idx++;
-	return (idx < length && [trimmed characterAtIndex:idx] == ' ');
-}
-
-+ (NSString *)orderedListItemTextForLine:(NSString *)line {
-	NSString *trimmed = [line stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
-	NSUInteger length = trimmed.length;
-	NSUInteger idx = 0;
-	while (idx < length && [self isDigitChar:[trimmed characterAtIndex:idx]]) idx++;
-	idx++; // точка
-	NSString *rest = [trimmed substringFromIndex:idx];
-	return [rest stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
-}
-
-#pragma mark - Рендер блока
-
-+ (NSAttributedString *)attributedStringForBlock:(MAMarkdownBlock *)block
-                                         baseFont:(UIFont *)baseFont
-                                        textColor:(UIColor *)textColor {
-	switch (block.type) {
-		case MABlockTypeHeader:
-			return [self attributedStringForHeader:block baseFont:baseFont textColor:textColor];
-		case MABlockTypeCode:
-			return [self attributedStringForCode:block baseFont:baseFont textColor:textColor];
-		case MABlockTypeQuote:
-			return [self attributedStringForQuote:block baseFont:baseFont textColor:textColor];
-		case MABlockTypeUnorderedList:
-			return [self attributedStringForList:block ordered:NO baseFont:baseFont textColor:textColor];
-		case MABlockTypeOrderedList:
-			return [self attributedStringForList:block ordered:YES baseFont:baseFont textColor:textColor];
-		case MABlockTypeRule:
-			return [self attributedStringForRuleWithFont:baseFont textColor:textColor];
-		case MABlockTypeParagraph:
-		default:
-			return [self inlineAttributedStringFromText:block.text baseFont:baseFont textColor:textColor];
+		case MD_BLOCK_H:
+			[self start:type];
+			_block.level = ((MD_BLOCK_H_DETAIL *)detail)->level;
+			break;
+		case MD_BLOCK_CODE:
+			[self start:type];
+			_block.language = MAAttribute(((MD_BLOCK_CODE_DETAIL *)detail)->lang);
+			break;
+		case MD_BLOCK_TABLE:
+			[self start:type];
+			_block.columns = ((MD_BLOCK_TABLE_DETAIL *)detail)->col_count;
+			break;
+		case MD_BLOCK_TD:
+		case MD_BLOCK_TH:
+			_headerCell = type == MD_BLOCK_TH;
+			_text = [[MAMDText alloc] init];
+			_text.alignment = ((MD_BLOCK_TD_DETAIL *)detail)->align;
+			[_block.cells addObject:_text];
+			break;
+		case MD_BLOCK_P: case MD_BLOCK_HR: case MD_BLOCK_HTML: [self start:type]; break;
+		default: break;
 	}
 }
 
-+ (NSAttributedString *)attributedStringForHeader:(MAMarkdownBlock *)block
-                                          baseFont:(UIFont *)baseFont
-                                         textColor:(UIColor *)textColor {
-	// H1 — жирный +6pt, дальше на 1pt меньше за уровень, но не мельче
-	// базового размера — заголовок не должен теряться в пузыре с обычным текстом.
-	CGFloat extra = MAX((CGFloat)(6 - (block.headerLevel - 1)), (CGFloat)1);
-	UIFont *headerFont = [self fontWithStyle:MAMarkdownFontStyleBold size:baseFont.pointSize + extra];
-	return [self inlineAttributedStringFromText:block.text baseFont:headerFont textColor:textColor];
-}
-
-+ (NSAttributedString *)attributedStringForCode:(MAMarkdownBlock *)block
-                                        baseFont:(UIFont *)baseFont
-                                       textColor:(UIColor *)textColor {
-	UIFont *codeFont = [self monospaceFontOfSize:baseFont.pointSize - 1];
-	UIColor *codeBackground = [UIColor colorWithWhite:0.5 alpha:0.15];
-
-	// UILabel красит NSBackgroundColorAttributeName по ширине текста в
-	// каждой отдельной строке, а не по ширине всего блока — короткие строки
-	// иначе давали бы "лесенку" из закрашенных прямоугольников разной
-	// ширины. Подбиваем каждую строку пробелами до длины самой длинной,
-	// тогда подсветка выстраивается в аккуратный прямоугольник.
-	NSArray *lines = [block.text componentsSeparatedByString:@"\n"];
-	NSUInteger maxLength = 0;
-	for (NSString *line in lines) {
-		maxLength = MAX(maxLength, line.length);
+- (void)leave:(MD_BLOCKTYPE)type {
+	switch (type) {
+		case MD_BLOCK_TH: case MD_BLOCK_TD:
+			_headerCell = NO;
+			_text = nil;
+			return;
+		case MD_BLOCK_TR: case MD_BLOCK_THEAD: case MD_BLOCK_TBODY: return;
+		case MD_BLOCK_QUOTE: --_quotes; break;
+		case MD_BLOCK_UL: case MD_BLOCK_OL: [_lists removeLastObject]; break;
+		case MD_BLOCK_LI:
+			if (_marker) [self start:MD_BLOCK_P];
+			break;
+		default: break;
 	}
-	NSMutableArray *paddedLines = [NSMutableArray arrayWithCapacity:lines.count];
-	for (NSString *line in lines) {
-		NSString *padding = [@"" stringByPaddingToLength:(maxLength - line.length) withString:@" " startingAtIndex:0];
-		[paddedLines addObject:[line stringByAppendingString:padding]];
-	}
-	NSString *paddedText = [paddedLines componentsJoinedByString:@"\n"];
-
-	NSMutableParagraphStyle *paragraphStyle = [[NSMutableParagraphStyle alloc] init];
-	// В коде часто нет пробелов (длинные идентификаторы/URL) — переносим по
-	// символу, чтобы строка не вылезала за пузырь целиком не разбитой.
-	paragraphStyle.lineBreakMode = NSLineBreakByCharWrapping;
-
-	return [[NSAttributedString alloc] initWithString:paddedText attributes:@{
-		NSFontAttributeName: codeFont,
-		NSForegroundColorAttributeName: textColor,
-		NSBackgroundColorAttributeName: codeBackground,
-		NSParagraphStyleAttributeName: paragraphStyle,
-	}];
+	[self finish];
 }
 
-+ (NSAttributedString *)attributedStringForQuote:(MAMarkdownBlock *)block
-                                         baseFont:(UIFont *)baseFont
-                                        textColor:(UIColor *)textColor {
-	UIFont *italicFont = [self fontWithStyle:MAMarkdownFontStyleItalic size:baseFont.pointSize];
-	UIColor *quoteColor = [textColor colorWithAlphaComponent:0.65];
-	NSMutableAttributedString *inner = [self inlineAttributedStringFromText:block.text baseFont:italicFont textColor:quoteColor];
-
-	NSMutableParagraphStyle *paragraphStyle = [[NSMutableParagraphStyle alloc] init];
-	paragraphStyle.headIndent = 12;
-	paragraphStyle.firstLineHeadIndent = 12;
-	[inner addAttribute:NSParagraphStyleAttributeName value:paragraphStyle range:NSMakeRange(0, inner.length)];
-	return inner;
-}
-
-+ (NSAttributedString *)attributedStringForList:(MAMarkdownBlock *)block
-                                        ordered:(BOOL)ordered
-                                       baseFont:(UIFont *)baseFont
-                                      textColor:(UIColor *)textColor {
-	NSMutableAttributedString *result = [[NSMutableAttributedString alloc] init];
-	NSInteger number = 1;
-
-	for (NSInteger idx = 0; idx < (NSInteger)block.listItems.count; idx++) {
-		NSString *itemText = block.listItems[idx];
-		NSString *markerText = ordered ? [NSString stringWithFormat:@"%ld.  ", (long)number] : @"•  ";
-		number++;
-
-		NSAttributedString *markerAttr = [[NSAttributedString alloc] initWithString:markerText
-		                                                                  attributes:@{NSFontAttributeName: baseFont,
-		                                                                               NSForegroundColorAttributeName: textColor}];
-		NSAttributedString *itemAttr = [self inlineAttributedStringFromText:itemText baseFont:baseFont textColor:textColor];
-
-		NSMutableAttributedString *line = [[NSMutableAttributedString alloc] init];
-		[line appendAttributedString:markerAttr];
-		[line appendAttributedString:itemAttr];
-
-		// Висячий отступ: если пункт списка перенёсся на вторую строку, она
-		// выравнивается под текст, а не "наезжает" на маркер.
-		NSMutableParagraphStyle *paragraphStyle = [[NSMutableParagraphStyle alloc] init];
-		paragraphStyle.headIndent = markerAttr.size.width;
-		[line addAttribute:NSParagraphStyleAttributeName value:paragraphStyle range:NSMakeRange(0, line.length)];
-
-		if (idx > 0) {
-			[result appendAttributedString:[[NSAttributedString alloc] initWithString:@"\n"
-			                                                              attributes:@{NSFontAttributeName: baseFont}]];
-		}
-		[result appendAttributedString:line];
-	}
-
-	return result;
-}
-
-+ (NSAttributedString *)attributedStringForRuleWithFont:(UIFont *)baseFont textColor:(UIColor *)textColor {
-	// Текстовая имитация линии — настоящую пришлось бы рисовать отдельным
-	// UIView, а пузырь сообщения — это простой UILabel без подвидов.
-	NSString *ruleText = [@"" stringByPaddingToLength:24 withString:@"─" startingAtIndex:0];
-	return [[NSAttributedString alloc] initWithString:ruleText attributes:@{
-		NSFontAttributeName: [UIFont systemFontOfSize:baseFont.pointSize],
-		NSForegroundColorAttributeName: [textColor colorWithAlphaComponent:0.35],
-	}];
-}
-
-#pragma mark - Инлайн-разбор (жирный/курсив/код/зачёркнутый/ссылки)
-
-+ (NSMutableAttributedString *)inlineAttributedStringFromText:(NSString *)text
-                                                       baseFont:(UIFont *)baseFont
-                                                      textColor:(UIColor *)textColor {
-	NSMutableAttributedString *result =
-		[[NSMutableAttributedString alloc] initWithString:text
-		                                        attributes:@{NSFontAttributeName: baseFont,
-		                                                     NSForegroundColorAttributeName: textColor}];
-
-	// Инлайн-код — первым, чтобь его содержимое не трогали остальные проходы.
-	[self applyCodeSpansToAttributedString:result baseFont:baseFont];
-
-	[self applyPattern:@"\\*\\*\\*(.+?)\\*\\*\\*|___(.+?)___"
-	toAttributedString:result
-	        usingBlock:^(NSRange innerRange) {
-		[self addStyle:(MAMarkdownFontStyleBold | MAMarkdownFontStyleItalic) toRange:innerRange inAttributedString:result];
-	}];
-
-	[self applyPattern:@"\\*\\*(.+?)\\*\\*|__(.+?)__"
-	toAttributedString:result
-	        usingBlock:^(NSRange innerRange) {
-		[self addStyle:MAMarkdownFontStyleBold toRange:innerRange inAttributedString:result];
-	}];
-
-	[self applyPattern:@"\\*(.+?)\\*|(?<![a-zA-Z0-9])_(.+?)_(?![a-zA-Z0-9])"
-	toAttributedString:result
-	        usingBlock:^(NSRange innerRange) {
-		[self addStyle:MAMarkdownFontStyleItalic toRange:innerRange inAttributedString:result];
-	}];
-
-	[self applyPattern:@"~~(.+?)~~"
-	toAttributedString:result
-	        usingBlock:^(NSRange innerRange) {
-		[result addAttribute:NSStrikethroughStyleAttributeName value:@(NSUnderlineStyleSingle) range:innerRange];
-	}];
-
-	[self applyLinksToAttributedString:result];
-
-	return result;
-}
-
-// Заменяет каждое совпадение pattern на его первую непустую захваченную
-// группу (тем самым "съедая" маркеры вроде ** или __) и зовёт block с
-// диапазоном, куда легла эта группа в итоговой строке — раскрашивать/менять
-// шрифт там дальше должен сам block.
-+ (void)applyPattern:(NSString *)pattern
-  toAttributedString:(NSMutableAttributedString *)attributedString
-          usingBlock:(void (^)(NSRange innerRange))block {
-	NSError *error = nil;
-	NSRegularExpression *regex = [NSRegularExpression regularExpressionWithPattern:pattern options:0 error:&error];
-	if (!regex) return;
-
-	NSString *string = attributedString.string;
-	NSArray *matches = [regex matchesInString:string options:0 range:NSMakeRange(0, string.length)];
-
-	// Обрабатываем справа налево: замена в конце строки не сдвигает индексы
-	// ещё не обработанных совпадений левее неё.
-	for (NSInteger idx = (NSInteger)matches.count - 1; idx >= 0; idx--) {
-		NSTextCheckingResult *match = matches[idx];
-		NSRange matchRange = match.range;
-
-		if ([self rangeIsLocked:matchRange inAttributedString:attributedString]) continue;
-
-		NSRange innerRange = NSMakeRange(NSNotFound, 0);
-		for (NSUInteger g = 1; g < match.numberOfRanges; g++) {
-			NSRange candidate = [match rangeAtIndex:g];
-			if (candidate.location != NSNotFound) {
-				innerRange = candidate;
+- (void)span:(MD_SPANTYPE)type opening:(BOOL)opening detail:(void *)detail {
+	switch (type) {
+		case MD_SPAN_EM: opening ? ++_italic : --_italic; break;
+		case MD_SPAN_STRONG: opening ? ++_bold : --_bold; break;
+		case MD_SPAN_DEL: opening ? ++_strike : --_strike; break;
+		case MD_SPAN_CODE: opening ? ++_mono : --_mono; break;
+		case MD_SPAN_A: case MD_SPAN_IMG: {
+			BOOL image = type == MD_SPAN_IMG;
+			if (!opening) {
+				if (!image && _text.value.length == _linkStart && [_links.lastObject isKindOfClass:[NSURL class]])
+					[self append:[_links.lastObject absoluteString]];
+				if (image) --_images;
+				[_links removeLastObject];
 				break;
 			}
+			if (image) ++_images;
+			else _linkStart = _text.value.length;
+			MD_ATTRIBUTE attr = image ? ((MD_SPAN_IMG_DETAIL *)detail)->src : ((MD_SPAN_A_DETAIL *)detail)->href;
+			NSURL *url = MAExternalURL(MAAttribute(attr));
+			[_links addObject:url ?: (id)[NSNull null]];
+			if (image) [self append:[MALocalizedString(@"Изображение") stringByAppendingString:@" ↗ "]];
+			break;
 		}
-		if (innerRange.location == NSNotFound) continue;
-
-		NSString *innerText = [string substringWithRange:innerRange];
-		NSDictionary *baseAttributes = [attributedString attributesAtIndex:matchRange.location effectiveRange:NULL];
-		NSAttributedString *replacement = [[NSAttributedString alloc] initWithString:innerText attributes:baseAttributes];
-		[attributedString replaceCharactersInRange:matchRange withAttributedString:replacement];
-
-		block(NSMakeRange(matchRange.location, innerText.length));
+		default: break;
 	}
 }
 
-+ (void)applyCodeSpansToAttributedString:(NSMutableAttributedString *)attributedString baseFont:(UIFont *)baseFont {
-	UIFont *codeFont = [self monospaceFontOfSize:baseFont.pointSize - 1];
-	UIColor *codeBackground = [UIColor colorWithWhite:0.5 alpha:0.15];
-
-	[self applyPattern:@"`([^`\\n]+)`"
-	toAttributedString:attributedString
-	        usingBlock:^(NSRange innerRange) {
-		[attributedString addAttribute:NSFontAttributeName value:codeFont range:innerRange];
-		[attributedString addAttribute:NSBackgroundColorAttributeName value:codeBackground range:innerRange];
-		[attributedString addAttribute:kMALockedAttributeName value:@YES range:innerRange];
-	}];
-}
-
-+ (void)applyLinksToAttributedString:(NSMutableAttributedString *)attributedString {
-	NSError *error = nil;
-	NSRegularExpression *regex = [NSRegularExpression regularExpressionWithPattern:@"\\[([^\\]]+)\\]\\(([^)]+)\\)"
-	                                                                        options:0
-	                                                                          error:&error];
-	if (!regex) return;
-
-	NSString *string = attributedString.string;
-	NSArray *matches = [regex matchesInString:string options:0 range:NSMakeRange(0, string.length)];
-
-	for (NSInteger idx = (NSInteger)matches.count - 1; idx >= 0; idx--) {
-		NSTextCheckingResult *match = matches[idx];
-		NSRange matchRange = match.range;
-		if ([self rangeIsLocked:matchRange inAttributedString:attributedString]) continue;
-
-		NSRange textRange = [match rangeAtIndex:1];
-		if (textRange.location == NSNotFound) continue;
-		NSString *linkText = [string substringWithRange:textRange];
-
-		NSDictionary *baseAttributes = [attributedString attributesAtIndex:matchRange.location effectiveRange:NULL];
-		NSMutableDictionary *linkAttributes = [baseAttributes mutableCopy];
-		linkAttributes[NSForegroundColorAttributeName] = [UIColor colorWithRed:0.20 green:0.45 blue:0.90 alpha:1.0];
-		linkAttributes[NSUnderlineStyleAttributeName] = @(NSUnderlineStyleSingle);
-
-		NSAttributedString *replacement = [[NSAttributedString alloc] initWithString:linkText attributes:linkAttributes];
-		[attributedString replaceCharactersInRange:matchRange withAttributedString:replacement];
+- (id)font {
+	BOOL code = _mono || _block.type == MD_BLOCK_CODE;
+	BOOL bold = _bold || _block.level || _headerCell;
+	CGFloat size = _document.fontSize;
+	if (_block.level) {
+		static const int delta[] = {0, 9, 6, 4, 2, 1, 0};
+		size += delta[MIN(6, _block.level)];
 	}
+	if (_block.type == MD_BLOCK_TABLE) size -= 1;
+	if (code) size -= 1;
+	NSString *name = code ? (bold ? @"Courier-Bold" : @"Courier") :
+		bold ? (_italic ? @"Helvetica-BoldOblique" : @"Helvetica-Bold") :
+		(_italic ? @"Helvetica-Oblique" : @"Helvetica");
+	NSString *key = [NSString stringWithFormat:@"%@%d", name, (int)size];
+	id font = _fonts[key];
+	if (!font) {
+		font = CFBridgingRelease(CTFontCreateWithName((__bridge CFStringRef)name, size, NULL));
+		_fonts[key] = font;
+	}
+	return font;
 }
 
-+ (BOOL)rangeIsLocked:(NSRange)range inAttributedString:(NSAttributedString *)attributedString {
-	if (range.length == 0 || NSMaxRange(range) > attributedString.length) return NO;
+- (void)append:(NSString *)value {
+	if (!value.length) return;
+	if (!_block) [self start:MD_BLOCK_P]; // Tight list items have no paragraph event.
+	if (!_text) return;
+	BOOL panel = _block.type == MD_BLOCK_CODE || _block.type == MD_BLOCK_TABLE;
+	UIColor *color = panel ? _document.panelInk : _document.ink;
+	NSMutableDictionary *attrs = [NSMutableDictionary dictionary];
+	attrs[(__bridge NSString *)kCTFontAttributeName] = [self font];
+	if (_strike) attrs[MA_MD_STRIKE] = @(YES);
+	if (_mono) attrs[MA_MD_INLINE] = _document.inlineFill;
+	id link = _links.lastObject;
+	if ([link isKindOfClass:[NSURL class]]) {
+		attrs[MA_MD_URL] = link;
+		if (_images) attrs[MA_MD_IMAGE] = link;
+		if (!panel) color = _document.accent;
+	}
+	attrs[(__bridge NSString *)kCTForegroundColorAttributeName] = (__bridge id)color.CGColor;
+	[_text.value appendAttributedString:[[NSAttributedString alloc] initWithString:value attributes:attrs]];
+}
+@end
 
-	__block BOOL locked = NO;
-	[attributedString enumerateAttribute:kMALockedAttributeName
-	                              inRange:range
-	                              options:0
-	                           usingBlock:^(id value, NSRange r, BOOL *stop) {
-		if ([value boolValue]) {
-			locked = YES;
-			*stop = YES;
+static int MAEnterBlock(MD_BLOCKTYPE type, void *detail, void *ctx) {
+	[(__bridge MAMDBuilder *)ctx enter:type detail:detail];
+	return 0;
+}
+static int MALeaveBlock(MD_BLOCKTYPE type, void *detail, void *ctx) {
+	[(__bridge MAMDBuilder *)ctx leave:type];
+	return 0;
+}
+static int MAEnterSpan(MD_SPANTYPE type, void *detail, void *ctx) {
+	[(__bridge MAMDBuilder *)ctx span:type opening:YES detail:detail];
+	return 0;
+}
+static int MALeaveSpan(MD_SPANTYPE type, void *detail, void *ctx) {
+	[(__bridge MAMDBuilder *)ctx span:type opening:NO detail:detail];
+	return 0;
+}
+static int MAReadText(MD_TEXTTYPE type, const char *text, MD_SIZE size, void *ctx) {
+	@autoreleasepool {
+		NSString *s;
+		switch (type) {
+			case MD_TEXT_NULLCHAR: s = @"\uFFFD"; break;
+			case MD_TEXT_BR: case MD_TEXT_SOFTBR: s = @"\n"; break;
+			case MD_TEXT_ENTITY: s = MAEntity(text, size); break;
+			case MD_TEXT_HTML: {
+				s = MAUTF8(text, size);
+				NSString *tag = [s.lowercaseString stringByReplacingOccurrencesOfString:@" " withString:@""];
+				if ([tag isEqualToString:@"<br>"] || [tag isEqualToString:@"<br/>"]) s = @"\n";
+				break;
+			}
+			default: s = MAUTF8(text, size); break;
 		}
-	}];
-	return locked;
-}
-
-#pragma mark - Шрифты
-
-// UIFontDescriptor (комбинирование "жирный"+"курсив" по маскам traits)
-// появился только в iOS 7 — на iOS 6.1 SDK его нет. Вместо этого держим
-// фиксированное семейство Helvetica с явными именами начертаний и сами
-// отслеживаем текущий стиль по уже применённому шрифту (см. -styleOfFont:).
-+ (void)addStyle:(MAMarkdownFontStyle)styleToAdd
-         toRange:(NSRange)range
-inAttributedString:(NSMutableAttributedString *)attributedString {
-	UIFont *currentFont = [attributedString attribute:NSFontAttributeName atIndex:range.location effectiveRange:NULL];
-	CGFloat size = currentFont ? currentFont.pointSize : 15;
-	MAMarkdownFontStyle combinedStyle = [self styleOfFont:currentFont] | styleToAdd;
-	UIFont *newFont = [self fontWithStyle:combinedStyle size:size];
-	[attributedString addAttribute:NSFontAttributeName value:newFont range:range];
-}
-
-+ (MAMarkdownFontStyle)styleOfFont:(UIFont *)font {
-	MAMarkdownFontStyle style = MAMarkdownFontStyleNone;
-	NSString *name = font.fontName;
-	if ([name rangeOfString:@"Bold"].location != NSNotFound) style |= MAMarkdownFontStyleBold;
-	if ([name rangeOfString:@"Oblique"].location != NSNotFound ||
-	    [name rangeOfString:@"Italic"].location != NSNotFound) {
-		style |= MAMarkdownFontStyleItalic;
+		[(__bridge MAMDBuilder *)ctx append:s];
 	}
-	return style;
+	return 0;
 }
 
-+ (UIFont *)fontWithStyle:(MAMarkdownFontStyle)style size:(CGFloat)size {
-	BOOL bold = (style & MAMarkdownFontStyleBold) != 0;
-	BOOL italic = (style & MAMarkdownFontStyleItalic) != 0;
-
-	NSString *fontName;
-	if (bold && italic) {
-		fontName = @"Helvetica-BoldOblique";
-	} else if (bold) {
-		fontName = @"Helvetica-Bold";
-	} else if (italic) {
-		fontName = @"Helvetica-Oblique";
-	} else {
-		fontName = @"Helvetica";
+@implementation MAMarkdownRenderer
+- (instancetype)initWithMarkdown:(NSString *)source baseFont:(UIFont *)font
+                      textColor:(UIColor *)color fromUser:(BOOL)user {
+	self = [super init];
+	if (!self) return nil;
+	MATheme *theme = [MATheme sharedTheme];
+	BOOL dark = theme.expressive && theme.dark;
+	_fontSize = font.pointSize;
+	_ink = color;
+	_accent = theme.expressive ? theme.accentColor :
+		(user ? [UIColor whiteColor] : [UIColor colorWithRed:.02 green:.29 blue:.65 alpha:1]);
+	_panel = dark ? [UIColor colorWithRed:.055 green:.085 blue:.08 alpha:1] :
+		[UIColor colorWithRed:.96 green:.98 blue:.975 alpha:1];
+	_panelInk = dark ? theme.primaryTextColor : [UIColor colorWithWhite:.10 alpha:1];
+	_lineColor = [_panelInk colorWithAlphaComponent:.23];
+	_inlineFill = [color colorWithAlphaComponent:.12];
+	_blocks = [NSMutableArray array];
+	MAMDBuilder *builder = [[MAMDBuilder alloc] initWithDocument:self];
+	MD_PARSER parser = {
+		.flags = MA_MD_FLAGS, .enter_block = MAEnterBlock, .leave_block = MALeaveBlock,
+		.enter_span = MAEnterSpan, .leave_span = MALeaveSpan, .text = MAReadText
+	};
+	NSData *bytes = [source dataUsingEncoding:NSUTF8StringEncoding];
+	int result = bytes.length && bytes.length <= UINT_MAX
+		? md_parse(bytes.bytes, (MD_SIZE)bytes.length, &parser, (__bridge void *)builder) : -1;
+	if (result || !_blocks.count) {
+		[_blocks removeAllObjects];
+		builder = [[MAMDBuilder alloc] initWithDocument:self];
+		[builder append:source];
 	}
-
-	UIFont *font = [UIFont fontWithName:fontName size:size];
-	return font ?: [UIFont systemFontOfSize:size];
+	return self;
 }
 
-+ (UIFont *)monospaceFontOfSize:(CGFloat)size {
-	UIFont *menlo = [UIFont fontWithName:@"Menlo-Regular" size:size];
-	return menlo ?: [UIFont fontWithName:@"Courier" size:size];
+- (CGSize)measureTable:(MAMDBlock *)block width:(CGFloat)available {
+	NSUInteger cols = block.columns;
+	if (!cols || block.cells.count < cols) return CGSizeZero;
+	NSMutableData *storage = [NSMutableData dataWithLength:cols * sizeof(CGFloat)];
+	CGFloat *widths = storage.mutableBytes;
+	CGFloat total = 0;
+	for (NSUInteger c = 0; c < cols; ++c) {
+		CGFloat preferred = 60;
+		for (NSUInteger i = c; i < block.cells.count; i += cols) {
+			MAMDText *text = block.cells[i];
+			if (!text.value.length) continue;
+			CTLineRef line = CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)text.value);
+			if (!line) continue;
+			preferred = MAX(preferred, ceil(CTLineGetTypographicBounds(line, NULL, NULL, NULL)) + 20);
+			CFRelease(line);
+			if (preferred >= 210) break;
+		}
+		widths[c] = MIN(preferred, MIN(210, available));
+		total += widths[c];
+	}
+	if (total < available) {
+		CGFloat extra = floor((available-total)/cols);
+		for (NSUInteger c = 0; c < cols; ++c) widths[c] += extra;
+		widths[cols-1] += available-total-extra*cols;
+		total = available;
+	}
+	CGFloat y = 0;
+	for (NSUInteger row = 0; row+cols <= block.cells.count; row += cols) {
+		CGFloat x = 0, height = 34;
+		for (NSUInteger c = 0; c < cols; ++c) {
+			MAMDText *text = block.cells[row+c];
+			CGSize size = [text layout:MAX(1,widths[c]-20)];
+			height = MAX(height, size.height+14);
+		}
+		for (NSUInteger c = 0; c < cols; ++c) {
+			MAMDText *text = block.cells[row+c];
+			text.frame = CGRectMake(x, y, widths[c], height);
+			x += widths[c];
+		}
+		y += height;
+	}
+	return CGSizeMake(total, y);
 }
 
+- (BOOL)matchesWidth:(CGFloat)width {
+	return self.measuredWidth == MAX(1, floor(width));
+}
+
+- (CGSize)sizeForWidth:(CGFloat)width {
+	width = MAX(1, floor(width));
+	if (self.measuredWidth == width) return self.measuredSize;
+	CGFloat y = 0, used = 0;
+	for (MAMDBlock *block in self.blocks) {
+		CGFloat indent = MIN(floor(width*.45), block.quotes*11 + block.depth*19 +
+		                    MAX(0, (NSInteger)block.marker.length*9-19));
+		CGFloat room = width-indent;
+		block.indent = indent;
+		CGSize size;
+		MAMDText *text = block.cells.count ? block.cells[0] : nil;
+		if (block.type == MD_BLOCK_TABLE) {
+			block.canvasSize = [self measureTable:block width:room];
+			size = CGSizeMake(room, block.canvasSize.height);
+		} else if (block.type == MD_BLOCK_CODE) {
+			CGSize code = [text layout:2048];
+			block.canvasSize = CGSizeMake(MAX(room, code.width+20), MAX(20,code.height)+16);
+			size = CGSizeMake(room, block.canvasSize.height+36);
+		} else if (block.type == MD_BLOCK_HR) {
+			size = CGSizeMake(room, 12);
+		} else {
+			size = [text layout:room];
+			if (block.marker.length) size.height = MAX(size.height, 19);
+			block.canvasSize = size;
+			if (text.value.length) {
+				NSRange range;
+				NSURL *image = [text.value attribute:MA_MD_IMAGE atIndex:0 longestEffectiveRange:&range
+					inRange:NSMakeRange(0, text.value.length)];
+				if ([image.scheme.lowercaseString isEqualToString:@"https"] && range.length == text.value.length) {
+					block.imageURL = image;
+					size = CGSizeMake(room, MIN(220, floor(room*.58)));
+				}
+			}
+		}
+		if (y > 0) y += block.level ? 13 : (block.depth ? 5 : 9);
+		block.frame = CGRectMake(indent, y, size.width, size.height);
+		used = MAX(used, CGRectGetMaxX(block.frame));
+		y = CGRectGetMaxY(block.frame);
+	}
+	self.measuredWidth = width;
+	self.measuredSize = CGSizeMake(MIN(width, MAX(1,ceil(used))), MAX(1,ceil(y)));
+	return self.measuredSize;
+}
 @end

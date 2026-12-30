@@ -1,4 +1,5 @@
 #import <UIKit/UIKit.h>
+#import "MAMaterialSwitch.h"
 
 // Базовый класс всех табличных экранов приложения (настройки, история).
 // Берёт на себя тему оформления, чтобы экраны о ней не заботились:
@@ -11,5 +12,7 @@
 // Если подкласс переопределяет tableView:willDisplayCell:forRowAtIndexPath: — вызывать super.
 // Идентификаторы ячеек grouped-таблиц нужно оборачивать в MAThemedReuseID() (см. MATheme.h).
 @interface MAThemedTableViewController : UITableViewController
+@property (nonatomic, weak) UITableViewCell *sheetAnchor;
+- (void)installSearchHeader:(UISearchBar *)bar;
 
 @end

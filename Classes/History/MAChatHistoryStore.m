@@ -2,6 +2,8 @@
 #import "MAChatSession.h"
 #import "MAVault.h"
 
+NSString *const MAChatSessionSavedNotification = @"MAChatSessionSavedNotification";
+
 @interface MAChatHistoryStore ()
 @property (nonatomic, strong) NSMutableArray *mutableSessions; // MAChatSession*
 // NO, пока на диске лежит зашифрованная история, которую сейчас нечем прочитать
@@ -52,6 +54,7 @@
 
 	[self sortSessions];
 	[self persistToDisk];
+	[[NSNotificationCenter defaultCenter] postNotificationName:MAChatSessionSavedNotification object:session];
 }
 
 - (void)deleteSession:(MAChatSession *)session {

@@ -2,6 +2,7 @@
 #import "MALocalization.h"
 #import "MAMessage.h"
 #import "MAHTTPClient.h"
+#import "MAChatStream.h"
 
 static NSString *const kAnthropicVersion = @"2023-06-01";
 
@@ -37,12 +38,26 @@ static NSString *const kAnthropicVersion = @"2023-06-01";
 #pragma mark - MAProvider
 
 - (void)sendMessages:(NSArray *)messages completion:(MAProviderCompletion)completion {
+	[self requestMessages:messages forCall:NO progress:nil completion:completion];
+}
+
+- (id<MACancellableRequest>)sendMessages:(NSArray *)messages progress:(MAProviderProgress)progress
+                             completion:(MAProviderCompletion)completion {
+	return [self requestMessages:messages forCall:NO progress:progress completion:completion];
+}
+
+- (id<MACancellableRequest>)sendCallMessages:(NSArray *)messages completion:(MAProviderCompletion)completion {
+	return [self requestMessages:messages forCall:YES progress:nil completion:completion];
+}
+
+- (id<MACancellableRequest>)requestMessages:(NSArray *)messages forCall:(BOOL)forCall
+                                  progress:(MAProviderProgress)progress completion:(MAProviderCompletion)completion {
 	if (self.apiKey.length == 0) {
 		NSError *error = [NSError errorWithDomain:MAProviderErrorDomain
 		                                      code:MAProviderErrorMissingAPIKey
 		                                  userInfo:@{NSLocalizedDescriptionKey: MALocalizedString(@"Не указан API-ключ Claude")}];
 		if (completion) completion(nil, error);
-		return;
+		return nil;
 	}
 
 	NSString *urlString = [self messagesURLString];
@@ -52,7 +67,7 @@ static NSString *const kAnthropicVersion = @"2023-06-01";
 		                                      code:MAProviderErrorInvalidURL
 		                                  userInfo:@{NSLocalizedDescriptionKey: MALocalizedString(@"Некорректный URL сервера")}];
 		if (completion) completion(nil, error);
-		return;
+		return nil;
 	}
 
 	// Claude не принимает role=system внутри messages — собираем все
@@ -95,6 +110,7 @@ static NSString *const kAnthropicVersion = @"2023-06-01";
 	body[@"model"] = self.model ?: @"";
 	body[@"max_tokens"] = @(self.maxTokens > 0 ? self.maxTokens : 1024);
 	body[@"messages"] = payloadMessages;
+	if (progress) body[@"stream"] = @(YES);
 	if (systemPrompt.length > 0) {
 		body[@"system"] = systemPrompt;
 	}
@@ -103,7 +119,7 @@ static NSString *const kAnthropicVersion = @"2023-06-01";
 	NSData *bodyData = [NSJSONSerialization dataWithJSONObject:body options:0 error:&jsonError];
 	if (!bodyData) {
 		if (completion) completion(nil, jsonError);
-		return;
+		return nil;
 	}
 
 	NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url];
@@ -113,10 +129,11 @@ static NSString *const kAnthropicVersion = @"2023-06-01";
 	[request setValue:self.apiKey forHTTPHeaderField:@"x-api-key"];
 	[request setValue:kAnthropicVersion forHTTPHeaderField:@"anthropic-version"];
 
-	[MAHTTPClient sendAsynchronousRequest:request
-	                            completion:^(NSURLResponse *response, NSData *data, NSError *connectionError) {
+	MAHTTPCompletion handler = ^(NSURLResponse *response, NSData *data, NSError *connectionError) {
 		[self handleResponse:response data:data error:connectionError completion:completion];
-	}];
+	};
+	if (forCall) return [MAHTTPClient sendVoiceRequest:request completion:handler];
+	return [MAChatStream send:request progress:progress completion:completion fallback:handler];
 }
 
 #pragma mark - Response parsing

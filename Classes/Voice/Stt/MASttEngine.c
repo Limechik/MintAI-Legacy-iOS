@@ -1,88 +1,93 @@
 #include "MASttEngine.h"
-#include "MAFbank.h"
-#include <math.h>
+#include "whisper.h"
 #include <stdio.h>
 #include <stdlib.h>
-
-#define MASTT_SAMPLE_RATE 16000
-#define MASTT_MAX_SECONDS 60
-#define MASTT_MIN_SAMPLES (MASTT_SAMPLE_RATE * 3 / 10)   // 0,3 с
-#define MASTT_MIN_RMS 1e-4f                              // тише — считаем тишиной
+#include <string.h>
+#include <unistd.h>
 
 struct MASttEngine {
-	MAFbank *fbank;
-	// Здесь появятся веса модели и состояние декодера.
+	struct whisper_context *context;
+	const char *language;
 };
 
-int MASttEngineSampleRate(void) { return MASTT_SAMPLE_RATE; }
-int MASttEngineMaxSeconds(void) { return MASTT_MAX_SECONDS; }
+int MASttEngineSampleRate(void) { return WHISPER_SAMPLE_RATE; }
+int MASttEngineMaxSeconds(void) { return 12; }
 
-MASttEngine *MASttEngineLoad(const char *modelPath, MASttStatus *status) {
-	MASttStatus dummy;
-	if (!status) status = &dummy;
+MASttEngine *MASttEngineLoad(const char *path, MASttStatus *status) {
+	MASttStatus ignored;
+	if (!status) status = &ignored;
+	FILE *file = path && *path ? fopen(path, "rb") : NULL;
+	if (!file) { *status = MASTT_ERR_NO_MODEL; return NULL; }
+	// Only the bundled multilingual Tiny Q5_1 fits the mobile memory budget.
+	uint32_t magic = 0;
+	int valid = fread(&magic, sizeof magic, 1, file) == 1 && magic == 0x67676d6c &&
+	            fseek(file, 0, SEEK_END) == 0 && ftell(file) == 32152673L;
+	fclose(file);
+	if (!valid) { *status = MASTT_ERR_BAD_MODEL; return NULL; }
 
-	if (!modelPath || !modelPath[0]) { *status = MASTT_ERR_NO_MODEL; return NULL; }
-	FILE *fp = fopen(modelPath, "rb");
-	if (!fp) { *status = MASTT_ERR_NO_MODEL; return NULL; }
-
-	// Пока формата модели нет — убеждаемся только, что файл читается и не пуст.
-	int firstByte = fgetc(fp);
-	fclose(fp);
-	if (firstByte == EOF) { *status = MASTT_ERR_BAD_MODEL; return NULL; }
-
-	MASttEngine *engine = (MASttEngine *)calloc(1, sizeof(MASttEngine));
+	MASttEngine *engine = calloc(1, sizeof *engine);
 	if (!engine) { *status = MASTT_ERR_MEMORY; return NULL; }
-
-	MAFbankConfig cfg;
-	MAFbankDefaultConfig(&cfg);
-	cfg.sample_rate = MASTT_SAMPLE_RATE;
-	engine->fbank = MAFbankCreate(&cfg);
-	if (!engine->fbank) {
-		free(engine);
-		*status = MASTT_ERR_MEMORY;
-		return NULL;
-	}
+	struct whisper_context_params config = whisper_context_default_params();
+	config.use_gpu = false;
+	engine->context = whisper_init_from_file_with_params(path, config);
+	if (!engine->context) { free(engine); *status = MASTT_ERR_BAD_MODEL; return NULL; }
+	engine->language = "ru";
 	*status = MASTT_OK;
 	return engine;
 }
 
+void MASttEngineSetLanguage(MASttEngine *engine, const char *language) {
+	if (engine) engine->language = language && !strcmp(language, "en") ? "en" : "ru";
+}
+
 void MASttEngineFree(MASttEngine *engine) {
 	if (!engine) return;
-	MAFbankDestroy(engine->fbank);
+	whisper_free(engine->context);
 	free(engine);
 }
 
+static bool cancelled(void *flag) {
+	return flag && __atomic_load_n((const volatile int *)flag, __ATOMIC_RELAXED);
+}
+
 MASttStatus MASttEngineTranscribe(MASttEngine *engine,
-                                  const float *samples, size_t numSamples, int sampleRate,
+                                  const float *samples, size_t count, int sampleRate,
                                   const volatile int *cancel,
-                                  char *outText, size_t outCapacity) {
-	if (outText && outCapacity > 0) outText[0] = '\0';
-	if (!engine || !samples || !outText || outCapacity == 0) return MASTT_ERR_BAD_INPUT;
-	if (sampleRate != MASTT_SAMPLE_RATE) return MASTT_ERR_BAD_INPUT;
-	if (numSamples > (size_t)MASTT_MAX_SECONDS * MASTT_SAMPLE_RATE) return MASTT_ERR_BAD_INPUT;
-	if (numSamples < MASTT_MIN_SAMPLES) return MASTT_ERR_NO_SPEECH;
-
+                                  char *outText, size_t capacity) {
+	if (!outText || !capacity) return MASTT_ERR_BAD_INPUT;
+	outText[0] = '\0';
+	if (!engine || !samples || sampleRate != WHISPER_SAMPLE_RATE ||
+	    count > (size_t)MASttEngineMaxSeconds() * sampleRate) return MASTT_ERR_BAD_INPUT;
+	if (cancelled((void *)cancel)) return MASTT_ERR_CANCELLED;
+	if (count < (size_t)sampleRate / 2) return MASTT_ERR_NO_SPEECH;
 	double energy = 0;
-	for (size_t i = 0; i < numSamples; i++) energy += (double)samples[i] * samples[i];
-	if (sqrt(energy / numSamples) < MASTT_MIN_RMS) return MASTT_ERR_NO_SPEECH;
+	for (size_t i = 0; i < count; ++i) energy += samples[i] * samples[i];
+	if (energy < 1e-6 * count) return MASTT_ERR_NO_SPEECH;
 
-	if (cancel && *cancel) return MASTT_ERR_CANCELLED;
-
-	int frames = MAFbankNumFrames(engine->fbank, numSamples);
-	int mels = MAFbankNumMels(engine->fbank);
-	if (frames <= 0) return MASTT_ERR_NO_SPEECH;
-
-	float *features = (float *)malloc(sizeof(float) * (size_t)frames * mels);
-	if (!features) return MASTT_ERR_MEMORY;
-	if (MAFbankCompute(engine->fbank, samples, numSamples, features) != frames) {
-		free(features);
-		return MASTT_ERR_BAD_INPUT;
+	struct whisper_full_params p = whisper_full_default_params(WHISPER_SAMPLING_GREEDY);
+	p.language = engine->language;
+	p.n_threads = sysconf(_SC_NPROCESSORS_ONLN) > 1 ? 2 : 1;
+	p.no_context = true;
+	p.n_max_text_ctx = 0;
+	p.single_segment = false;
+	p.no_timestamps = false;
+	p.print_progress = p.print_realtime = p.print_timestamps = false;
+	p.greedy.best_of = 1;
+	p.temperature_inc = 0;
+	p.max_tokens = 100;
+	p.audio_ctx = 750;
+	p.abort_callback = cancelled;
+	p.abort_callback_user_data = (void *)cancel;
+	int result = whisper_full(engine->context, p, samples, (int)count);
+	if (cancelled((void *)cancel)) return MASTT_ERR_CANCELLED;
+	if (result != 0) return MASTT_ERR_DECODE;
+	size_t used = 0;
+	for (int i = 0; i < whisper_full_n_segments(engine->context); ++i) {
+		const char *segment = whisper_full_get_segment_text(engine->context, i);
+		size_t length = strlen(segment);
+		if (length >= capacity - used) return MASTT_ERR_BAD_INPUT;
+		memcpy(outText + used, segment, length + 1);
+		used += length;
 	}
-	MAFbankNormalizeCMVN(features, frames, mels);
-
-	if (cancel && *cancel) { free(features); return MASTT_ERR_CANCELLED; }
-
-	// TODO: прогнать features через нейросеть и декодировать CTC в текст.
-	free(features);
-	return MASTT_ERR_NOT_IMPLEMENTED;
+	return used ? MASTT_OK : MASTT_ERR_NO_SPEECH;
 }

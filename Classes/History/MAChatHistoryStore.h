@@ -1,6 +1,7 @@
 #import <Foundation/Foundation.h>
 
 @class MAChatSession;
+extern NSString *const MAChatSessionSavedNotification;
 
 // Синглтон для чтения/записи списка сохранённых бесед на диск
 // (~/Documents/ChatHistory.archive, NSKeyedArchiver — просто и достаточно

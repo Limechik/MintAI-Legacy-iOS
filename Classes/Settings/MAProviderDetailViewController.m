@@ -1,5 +1,8 @@
 #import "MAProviderDetailViewController.h"
+#import "MAMaterialDialog.h"
+#import "MAWindowLayout.h"
 #import "MALocalProvider.h"
+#import "MAOpenAICompatibleProvider.h"
 #import "MAModelPickerViewController.h"
 #import "MALocalization.h"
 #import "MATheme.h"
@@ -10,7 +13,7 @@ typedef NS_ENUM(NSInteger, MADetailRow) {
 	MADetailRowAPIKey // добавляется в список строк, если provider.requiresAPIKey или это локальный сервер (ключ необязателен)
 };
 
-// Секция «инструменты» есть только у локального сервера (MALocalProvider).
+// Инструменты локального сервера.
 typedef NS_ENUM(NSInteger, MALocalToolRow) {
 	MALocalToolRowPreset,
 	MALocalToolRowCheck
@@ -97,14 +100,17 @@ typedef NS_ENUM(NSInteger, MALocalToolRow) {
 	return self.provider.requiresAPIKey || [self isLocalServer];
 }
 
-// Разметка секций: 0 — поля; у локального сервера 1 — инструменты (пресет, проверка);
-// последняя — кнопка «Сделать активным».
+- (NSArray *)catalogModels {
+	if (![self.provider isKindOfClass:[MAOpenAICompatibleProvider class]]) return nil;
+	return ((MAOpenAICompatibleProvider *)self.provider).catalogModels;
+}
+
 - (NSInteger)toolsSection {
-	return [self isLocalServer] ? 1 : NSNotFound;
+	return ([self isLocalServer] || self.catalogModels.count) ? 1 : NSNotFound;
 }
 
 - (NSInteger)activeSection {
-	return [self isLocalServer] ? 2 : 1;
+	return [self toolsSection] == NSNotFound ? 1 : 2;
 }
 
 - (NSArray *)rows {
@@ -118,26 +124,13 @@ typedef NS_ENUM(NSInteger, MALocalToolRow) {
 #pragma mark - UITableViewDataSource
 
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
-	return [self activeSection] + 1;
+	return [self activeSection] + (self.activateBlock ? 1 : 0);
 }
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
 	if (section == 0) return [self rows].count;
-	if (section == [self toolsSection]) return 2;
+	if (section == [self toolsSection]) return [self isLocalServer] ? 2 : 1;
 	return 1; // кнопка "сделать активным"
-}
-
-- (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
-	if (section == 0 && [self isLocalServer]) {
-		return MALocalizedString(@"Укажите адрес сервера в вашей Wi-Fi сети, например http://192.168.0.5:11434/v1. Ollama: запускайте с OLLAMA_HOST=0.0.0.0. LM Studio: включите «Serve on Local Network». Ключ нужен, только если сервер защищён.");
-	}
-	if (section == 0 && [self.provider.identifier rangeOfString:@"custom"].location != NSNotFound) {
-		return MALocalizedString(@"Укажите базовый URL своего сервера. Сервер должен отвечать в формате OpenAI (/chat/completions или /images/generations).");
-	}
-	if (section == 0 && [self.provider.identifier isEqualToString:@"openrouter-image"]) {
-		return MALocalizedString(@"Нужна модель с генерацией изображений, например google/gemini-2.5-flash-image или openai/gpt-image-2. Полный список: openrouter.ai/models?output_modalities=image");
-	}
-	return nil;
 }
 
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
@@ -164,8 +157,8 @@ typedef NS_ENUM(NSInteger, MALocalToolRow) {
 		}
 	}
 
-	UITextField *field = [[UITextField alloc] initWithFrame:CGRectMake(15, 0, cell.contentView.bounds.size.width - 30, 44)];
-	field.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+	UITextField *field = [[UITextField alloc] initWithFrame:CGRectInset(cell.contentView.bounds, 15, 0)];
+	field.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
 	field.autocorrectionType = UITextAutocorrectionTypeNo;
 	field.autocapitalizationType = UITextAutocapitalizationTypeNone;
 	field.clearButtonMode = UITextFieldViewModeWhileEditing;
@@ -175,36 +168,38 @@ typedef NS_ENUM(NSInteger, MALocalToolRow) {
 	field.textColor = theme.primaryTextColor;
 	field.keyboardAppearance = theme.keyboardAppearance;
 
+	NSString *name = nil;
 	switch (row) {
 		case MADetailRowBaseURL:
-			field.placeholder = [self isLocalServer] ? @"http://192.168.0.5:11434/v1" : @"Base URL";
+			name = @"Base URL";
 			field.text = self.provider.baseURLString;
 			field.keyboardType = UIKeyboardTypeURL;
 			self.baseURLField = field;
 			break;
 		case MADetailRowModel:
-			field.placeholder = MALocalizedString(@"Модель");
+			name = MALocalizedString(@"Модель");
 			field.text = self.provider.model;
 			self.modelField = field;
 			break;
 		case MADetailRowAPIKey:
-			field.placeholder = [self isLocalServer] ? MALocalizedString(@"API-ключ (необязательно)") : MALocalizedString(@"API-ключ");
+			name = MALocalizedString(@"API-ключ");
 			field.text = self.provider.apiKey;
 			field.secureTextEntry = YES;
 			self.apiKeyField = field;
 			break;
 	}
 
-	[self applyPlaceholderColorToField:field];
+	UILabel *label = [[UILabel alloc] initWithFrame:CGRectMake(0, 0, 78, 24)];
+	label.text = name;
+	label.font = [UIFont systemFontOfSize:14];
+	label.textColor = theme.secondaryTextColor;
+	label.backgroundColor = [UIColor clearColor];
+	label.isAccessibilityElement = NO;
+	field.accessibilityLabel = name;
+	field.leftView = label;
+	field.leftViewMode = UITextFieldViewModeAlways;
 	[cell.contentView addSubview:field];
 	return cell;
-}
-
-// Штатный placeholder серый и на тёмной ячейке едва виден — в тёмной теме перекрашиваем.
-- (void)applyPlaceholderColorToField:(UITextField *)field {
-	if (![MATheme sharedTheme].dark || field.placeholder.length == 0) return;
-	field.attributedPlaceholder = [[NSAttributedString alloc] initWithString:field.placeholder
-	                                                              attributes:@{NSForegroundColorAttributeName: [MATheme sharedTheme].placeholderTextColor}];
 }
 
 - (UITableViewCell *)toolCellForRow:(NSInteger)row {
@@ -213,7 +208,10 @@ typedef NS_ENUM(NSInteger, MALocalToolRow) {
 	cell.textLabel.textAlignment = NSTextAlignmentCenter;
 	cell.textLabel.textColor = [MATheme sharedTheme].actionColor;
 
-	if (row == MALocalToolRowPreset) {
+	if (self.catalogModels.count) {
+		cell.textLabel.text = MALocalizedString(@"Выбрать модель");
+		cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+	} else if (row == MALocalToolRowPreset) {
 		cell.textLabel.text = MALocalizedString(@"Выбрать пресет сервера");
 	} else if (self.checkingConnection) {
 		cell.textLabel.text = MALocalizedString(@"Подключение…");
@@ -258,7 +256,10 @@ typedef NS_ENUM(NSInteger, MALocalToolRow) {
 	[tableView deselectRowAtIndexPath:indexPath animated:YES];
 
 	if (indexPath.section == [self toolsSection]) {
-		if (indexPath.row == MALocalToolRowPreset) [self showPresetSheet];
+		if (self.catalogModels.count) {
+			[self commitFieldValues];
+			[self showModels:self.catalogModels];
+		} else if (indexPath.row == MALocalToolRowPreset) [self showPresetSheet];
 		else [self checkConnection];
 		return;
 	}
@@ -284,7 +285,7 @@ typedef NS_ENUM(NSInteger, MALocalToolRow) {
 		[sheet addButtonWithTitle:preset[@"name"]];
 	}
 	sheet.cancelButtonIndex = [sheet addButtonWithTitle:MALocalizedString(@"Отмена")];
-	[sheet showInView:self.view];
+	MAShowSheet(sheet, self.view, self.sheetAnchor);
 }
 
 // Подставляет адрес вида http://<хост>:<порт>/v1. Хост берётся из уже введённого адреса;
@@ -325,7 +326,7 @@ typedef NS_ENUM(NSInteger, MALocalToolRow) {
 
 	MALocalProvider *local = (MALocalProvider *)self.provider;
 	if (local.baseURLString.length == 0) {
-		[self showAlertWithTitle:MALocalizedString(@"Ошибка") message:MALocalizedString(@"Сначала укажите адрес сервера.")];
+		[self showAlertWithTitle:MALocalizedString(@"Ошибка") message:MALocalizedString(@"Адрес сервера не указан.")];
 		return;
 	}
 
@@ -347,27 +348,29 @@ typedef NS_ENUM(NSInteger, MALocalToolRow) {
 		}
 		if (models.count == 0) {
 			[strongSelf showAlertWithTitle:MALocalizedString(@"Модели не найдены")
-			                       message:MALocalizedString(@"Сервер отвечает, но список моделей пуст. Загрузите модель на сервере (например, ollama pull) и повторите.")];
+			                       message:MALocalizedString(@"Список моделей пуст.")];
 			return;
 		}
 
-		MAModelPickerViewController *picker = [[MAModelPickerViewController alloc]
-			initWithModels:models
-			 selectedModel:strongSelf.provider.model
-			      onSelect:^(NSString *model) {
-			__strong typeof(weakSelf) innerSelf = weakSelf;
-			if (!innerSelf) return;
-			innerSelf.provider.model = model;
-			if (innerSelf.saveBlock) innerSelf.saveBlock();
-			[innerSelf reloadFields];
-		}];
-		[strongSelf.navigationController pushViewController:picker animated:YES];
+		[strongSelf showModels:models];
 	}];
 }
 
+- (void)showModels:(NSArray *)models {
+	__weak typeof(self) weakSelf = self;
+	MAModelPickerViewController *picker = [[MAModelPickerViewController alloc]
+		initWithModels:models selectedModel:self.provider.model onSelect:^(NSString *model) {
+			__strong typeof(weakSelf) owner = weakSelf;
+			if (!owner) return;
+			owner.provider.model = model;
+			if (owner.saveBlock) owner.saveBlock();
+			[owner reloadFields];
+		}];
+	[self.navigationController pushViewController:picker animated:YES];
+}
+
 - (void)showAlertWithTitle:(NSString *)title message:(NSString *)message {
-	UIAlertView *alert = [[UIAlertView alloc] initWithTitle:title message:message delegate:nil cancelButtonTitle:@"OK" otherButtonTitles:nil];
-	[alert show];
+	MAShowMessage(self.view, title, message);
 }
 
 #pragma mark - UITextFieldDelegate
