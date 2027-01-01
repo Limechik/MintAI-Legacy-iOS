@@ -325,8 +325,10 @@ static const CGFloat kAttachmentBarHeight = 60.0;
 	field.rightViewMode = theme.expressive ? UITextFieldViewModeAlways : UITextFieldViewModeNever;
 	field.font = [UIFont systemFontOfSize:theme.expressive ? 16 : 14];
 	[self.plusButton setImage:(theme.expressive ? [MAMaterialArtwork button:MAMaterialAdd] : [UIImage imageNamed:@"Plus"]) forState:UIControlStateNormal];
-	[self.sendButton setImage:(self.isSending ? [MAMaterialArtwork button:MAMaterialStop] :
-		(theme.expressive ? [MAMaterialArtwork button:MAMaterialSend] : [UIImage imageNamed:@"Send"])) forState:UIControlStateNormal];
+	UIImage *sendImage = theme.expressive
+		? [MAMaterialArtwork button:(self.isSending ? MAMaterialStop : MAMaterialSend)]
+		: [UIImage imageNamed:(self.isSending ? @"MicRec" : @"Send")];
+	[self.sendButton setImage:sendImage forState:UIControlStateNormal];
 	self.plusButton.accessibilityLabel = MALocalizedString(@"Действия");
 	self.sendButton.accessibilityLabel = MALocalizedString(self.isSending ? @"Остановить ответ" : @"Отправить");
 	self.welcomeMark.image = theme.expressive ? [MAMaterialArtwork rosette] : nil;

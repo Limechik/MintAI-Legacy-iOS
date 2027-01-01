@@ -13,6 +13,7 @@
 
 @interface MAAppDelegate () <UITabBarControllerDelegate>
 @property (nonatomic) BOOL changingTab;
+@property (nonatomic) BOOL buildTabsOnActivation;
 @end
 
 @implementation MAAppDelegate
@@ -41,18 +42,24 @@
 	// Ключ шифрования истории и API-ключей. Без PIN он достаётся из Keychain сразу.
 	[[MAVault sharedVault] prepareAtLaunch];
 
-	if ([MAAppLock sharedLock].enabled && ![MAVault sharedVault].unlocked) {
-		// Ключ упакован PIN-кодом, поэтому историю и API-ключи пока не прочитать.
-		// Интерфейс (а с ним история, провайдеры и ключи) создаём только после
-		// ввода PIN; пока под экраном блокировки пустой фон.
+	BOOL waitingForPIN = [MAAppLock sharedLock].enabled && ![MAVault sharedVault].unlocked;
+	// На iOS 17 сначала даём UIWindow завершить начальную раскладку и
+	// установку ориентации без вложенных контейнеров вкладок и навигации.
+	self.buildTabsOnActivation = !waitingForPIN && [UIDevice currentDevice].systemVersion.integerValue >= 17;
+	if (waitingForPIN || self.buildTabsOnActivation) {
 		UIViewController *placeholder = [[UIViewController alloc] init];
 		placeholder.view.backgroundColor = theme.backgroundColor;
 		self.window.rootViewController = placeholder;
+	}
+	if (waitingForPIN) {
+		// Ключ упакован PIN-кодом, поэтому историю и API-ключи пока не прочитать.
+		// Интерфейс (а с ним история, провайдеры и ключи) создаём только после
+		// ввода PIN; пока под экраном блокировки пустой фон.
 		[[NSNotificationCenter defaultCenter] addObserver:self
 		                                          selector:@selector(appLockDidUnlock:)
 		                                              name:MAAppLockDidUnlockNotification
 		                                            object:nil];
-	} else {
+	} else if (!self.buildTabsOnActivation) {
 		[self buildInterfaceIfNeeded];
 	}
 	[self.window makeKeyAndVisible];
@@ -122,6 +129,10 @@
 
 - (void)applicationDidBecomeActive:(UIApplication *)application {
 	[[MAAppLock sharedLock] applicationDidBecomeActive];
+	if (self.buildTabsOnActivation) {
+		self.buildTabsOnActivation = NO;
+		[self buildInterfaceIfNeeded];
+	}
 }
 
 - (BOOL)tabBarController:(UITabBarController *)tabs shouldSelectViewController:(UIViewController *)controller {
